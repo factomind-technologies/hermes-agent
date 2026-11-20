@@ -2702,6 +2702,57 @@ class TestEditMessageStreamingPipeline:
 class TestReactions:
     """Test emoji reaction methods."""
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("admitted", [True, False])
+    async def test_unmentioned_slack_message_reacts_only_on_agent_handoff(self, adapter, monkeypatch, admitted):
+        from types import SimpleNamespace
+
+        from gateway.run import GatewayRunner
+
+        adapter.config.extra["free_response_channels"] = ["C123"]
+        client = adapter._app.client
+        client.reactions_add = AsyncMock()
+        client.reactions_remove = AsyncMock()
+        ts = "1234567890.000040"
+        await adapter._handle_slack_message({
+            "text": "hello", "user": "U_USER", "channel": "C123", "channel_type": "channel", "ts": ts,
+        })
+        event = adapter.handle_message.await_args.args[0]
+        await adapter.on_processing_start(event)
+        client.reactions_add.assert_not_awaited()
+
+        prepared = SimpleNamespace(history=[], message_text=event.text, **dict.fromkeys((
+            "context_prompt", "title_user_message", "persist_user_message", "persist_user_timestamp",
+            "persist_user_display_kind", "persistence_owner",
+        )))
+        setup = (event.source, SimpleNamespace(session_id="session"), "key", prepared, None,
+                 object(), (None, event.source))
+        monkeypatch.setattr("gateway.run_turn_setup_guard.run_preagent_setup", AsyncMock(
+            return_value=(setup, None) if admitted else (None, "dropped"),
+        ))
+
+        class AgentEntered(Exception):
+            pass
+
+        async def run_agent(**kwargs):
+            client.reactions_add.assert_awaited_once_with(channel="C123", timestamp=ts, name="eyes")
+            raise AgentEntered
+
+        runner = MagicMock(spec=GatewayRunner,
+            _intake_adapter_for=lambda source: adapter, _run_agent=AsyncMock(side_effect=run_agent),
+            _reply_anchor_for_event=lambda event: ts, _clear_session_env=MagicMock(),
+            _hmwa_agent_error_reply=AsyncMock(),
+        )
+        await GatewayRunner._handle_message_with_agent(runner, event, event.source, "key", 1)
+        if admitted:
+            assert isinstance(runner._hmwa_agent_error_reply.await_args.args[0], AgentEntered)
+        else:
+            runner._run_agent.assert_not_awaited()
+            from gateway.platforms.event import ProcessingOutcome
+            await adapter.on_processing_complete(event, ProcessingOutcome.SUCCESS)
+            client.reactions_add.assert_not_awaited()
+            client.reactions_remove.assert_not_awaited()
+
 
 
 
@@ -2726,7 +2777,7 @@ class TestReactions:
         # _handle_slack_message should register the message for reactions
         assert "1234567890.000001" in adapter._reacting_message_ids
 
-        # Simulate the base class calling on_processing_start
+        # Simulate the gateway handing the message to the agent.
         from gateway.platforms.base import SessionSource
         from gateway.platforms.event import MessageType
         from gateway.config import Platform
@@ -2743,7 +2794,7 @@ class TestReactions:
             source=source,
             message_id="1234567890.000001",
         )
-        await adapter.on_processing_start(msg_event)
+        await adapter.on_agent_turn_start(msg_event)
 
         add_calls = adapter._app.client.reactions_add.call_args_list
         assert len(add_calls) == 1

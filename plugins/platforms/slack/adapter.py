@@ -1073,7 +1073,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         # Persistent sessions survive gateway restarts, but messages that arrived while the gateway was DOWN
         # never reached the session. Keys follow the thread session-key scoping. See #63530.
         self._thread_rehydration_checked: set = set()
-        self._reacting_message_ids: set = set()
+        self._reacting_message_ids: dict = {}  # eligible message marker -> eyes sent
         # Active Assistant statuses by (team_id, channel_id, thread_ts) so cleanup
         # can't clear an overlapping Slack Connect workspace; evicted oldest-thread-first.
         self._active_status_threads: dict[tuple[str, str, str], dict[str, Any]] = {}
@@ -3166,18 +3166,27 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         return (ts, team_id, marker) if ts and marker in self._reacting_message_ids else None
 
     async def on_processing_start(self, event: MessageEvent) -> None:
-        """Add an in-progress reaction when message processing begins, and route the replies of
-        the turn starting here to its own owner: a drain task or an in-band follow-up the runner
-        drains otherwise keeps the previous turn's owner. Skipped only for a sender the runner
-        will not admit, which a channel never answers."""
+        """Route the replies of the turn starting here to its own owner: a drain task or an
+        in-band follow-up the runner drains otherwise keeps the previous turn's owner. Skipped
+        only for a sender the runner will not admit, which a channel never answers."""
         bind_reply_owner(event)
+
+    async def on_agent_turn_start(self, event: MessageEvent) -> None:
+        """Acknowledge the original Slack message only when it reaches the agent."""
         target = self._reacting_target(event)
         if target is None:
             return
-        ts, team_id, _marker = target
+        ts, team_id, marker = target
         channel_id = getattr(event.source, "chat_id", None)
-        if channel_id:
-            await self._react(channel_id, ts, "eyes", team_id, remove=False)
+        if channel_id and not self._reacting_message_ids[marker]:
+            try:
+                async with asyncio.timeout(2):
+                    sent = await self._react(channel_id, ts, "eyes", team_id, remove=False)
+            except TimeoutError:
+                logger.debug("[Slack] in-progress reaction timed out")
+                return
+            if marker in self._reacting_message_ids:
+                self._reacting_message_ids[marker] = sent
 
     async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
         """Swap the in-progress reaction for a final success/failure reaction."""
@@ -3185,7 +3194,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         if target is None:
             return
         ts, team_id, marker = target
-        self._reacting_message_ids.discard(marker)
+        if not self._reacting_message_ids.pop(marker, False):
+            return
         channel_id = getattr(event.source, "chat_id", None)
         if not channel_id:
             return
@@ -4437,7 +4447,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
 
     def _track_reacting_message(self, team_id: str, ts: str) -> None:
         """Mark ``ts`` for the reaction lifecycle, evicting oldest-ts-first past the cap."""
-        self._reacting_message_ids.add(self._workspace_message_marker(team_id, ts))
+        self._reacting_message_ids.setdefault(self._workspace_message_marker(team_id, ts), False)
         self._evict_oldest_by_ts(self._reacting_message_ids, self._REACTING_MESSAGE_IDS_MAX)
 
     async def _handle_slack_message(self, event: dict, payload: Optional[dict] = None) -> None:
@@ -4732,9 +4742,9 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                 routing_text, bot_uid, channel_id=channel_id, opens_own_session=thread_ts == ts,
                 channel_thread_followup=is_thread_reply and not is_dm,
                 addressed=is_one_to_one_dm or is_mentioned or is_command_text or force_process))
-        # React only when directly addressed; MPIMs are shared, so they need a
-        # mention like any channel.
-        if (is_one_to_one_dm or is_mentioned) and self._reactions_enabled():
+        # Track real messages that passed Slack routing, including unmentioned replies. The
+        # gateway adds the reaction only at agent handoff, after its own drop gates.
+        if ts and not force_process and self._reactions_enabled():
             self._track_reacting_message(team_id, ts)
         # App-context is per-turn UI state: in the user message, not SessionSource (would rebuild
         # the agent per view switch and leak stale context). Inert label, never a channel body.

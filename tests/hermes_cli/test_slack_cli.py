@@ -117,6 +117,10 @@ class TestSlackManifestArgparse:
 class TestSlackFullManifest:
     """Generated full Slack app manifest used by `hermes slack manifest`."""
 
+    def test_manifest_grants_processing_reactions_without_assistant_mode(self):
+        manifest = _build_full_manifest("Hermes", "Slack agent", include_assistant=False)
+        assert "reactions:write" in manifest["oauth_config"]["scopes"]["bot"]
+
 
 
 

@@ -191,6 +191,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             # turn preparation gates have passed when the agent runner is entered.
             event._heartbeat_execution_started = True
             _turn_channel_prompt, _turn_source = channel
+            from gateway.run_turn_followup_ack import run_agent_start_hook
+            intake_adapter_for = getattr(self, "_intake_adapter_for", None)
+            if callable(intake_adapter_for):
+                await run_agent_start_hook(intake_adapter_for(source), event)
             agent_result = await self._run_agent(
                 message=message_text, context_prompt=prepared.context_prompt, history=history, source=_turn_source,
                 session_id=_run_start_session_id, session_key=session_key,
@@ -1653,7 +1657,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             return result
         # Acknowledge the follow-up like an idle-session message (base.py's hook site never sees an in-band
         # drain), via the adapter of its OWN source: only that profile's instance holds its reaction state.
-        from gateway.run_turn_followup_ack import _close_superseded_followup, _followup_cancel_outcome, _run_followup_processing_hook
+        from gateway.run_turn_followup_ack import (
+            _close_superseded_followup, _followup_cancel_outcome, _run_followup_processing_hook, run_agent_start_hook,
+        )
         await _run_followup_processing_hook(_hook_adapter, _turn_event, "on_processing_start")
         # The re-baseline sits inside the try: a /stop landing on its DB await must still close the marker.
         try:
@@ -1667,6 +1673,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 # the steer is accepted, so close it only when the next turn actually starts.
                 if seal := getattr(turn_ctx, "seal_streamed_reply", None):
                     seal()
+                await run_agent_start_hook(_hook_adapter, _turn_event)
                 followup_result = await self._run_agent(
                     message=next_message, context_prompt=turn_ctx.context_prompt, history=updated_history,
                     source=next_source, session_id=session_id, session_key=next_session_key,
