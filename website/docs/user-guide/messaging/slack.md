@@ -767,6 +767,14 @@ Scope and safety:
 - The rest of the pipeline is unchanged: mention gating, `allowed_channels`,
   and `SLACK_ALLOWED_USERS` still apply to the (now human) sender.
 
+### Agent Turn Acknowledgment
+
+Hermes adds 👀 to the original Slack message when it starts an agent turn, not
+when Slack first delivers the event. Dropped messages do not get the reaction.
+When the turn completes, Hermes removes 👀 and adds ✅ or ❌ for success or
+failure. This requires the bot's `reactions:write` scope. For an existing app,
+add the scope and reinstall it to the workspace if it was not already granted.
+
 ### Reaction Triggers (`reaction_triggers`)
 
 By default, emoji reactions are acknowledged and dropped — a 👍 on a bot

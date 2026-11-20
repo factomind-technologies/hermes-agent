@@ -14,11 +14,19 @@ import asyncio
 from gateway.platforms.base import BasePlatformAdapter, MessageEvent, ProcessingOutcome
 
 
+async def run_agent_start_hook(adapter, event: MessageEvent | None) -> None:
+    """Notify adapters opting into a receipt at the agent handoff, not at ingress."""
+    if event is None or event.internal or not event.message_id:
+        return
+    if callable(getattr(type(adapter), "on_agent_turn_start", None)):
+        await adapter._run_processing_hook("on_agent_turn_start", event)
+
+
 def _followup_processing_hooks_apply(adapter, event: MessageEvent | None) -> bool:
     """Both conditions are necessary: a real inbound platform message to acknowledge (adapters key their
     marker off ``message_id`` — Slack/Telegram/Feishu/Matrix/Photon — or off ``raw_message`` — Signal,
     Discord; synthetic drains such as ``/goal`` continuations, wake-ups and startup auto-resume carry
-    neither and must stay silent), and an adapter that overrides ``on_processing_start``. We bracket, so
+    neither and must stay silent), and an adapter that opts into processing or agent-start hooks. We bracket, so
     both halves must belong to us: a complete-only adapter (Google Chat reaps its typing card there,
     webhook ends its per-delivery session) would otherwise be handed a completion for a turn whose reply
     is delivered only after the drain chain unwinds back into ``_process_message_background``."""
@@ -26,6 +34,8 @@ def _followup_processing_hooks_apply(adapter, event: MessageEvent | None) -> boo
         return False
     if not (getattr(event, "message_id", None) or getattr(event, "raw_message", None)):
         return False
+    if callable(getattr(type(adapter), "on_agent_turn_start", None)):
+        return True
     start_hook = getattr(type(adapter), "on_processing_start", None)
     return start_hook is not None and start_hook is not BasePlatformAdapter.on_processing_start
 
