@@ -334,9 +334,12 @@ def _slack_platform_notes(context: SessionContext) -> list[str]:
     lines = ["", _SLACK_TOOLS_NOTE if _slack_tools_loaded() else _SLACK_NO_TOOLS_NOTE]
     if context.shared_multi_user_session:
         lines.append(
-            "In shared Slack threads, use the current turn's sender prefix as the only verified "
-            "current-author mention target. Do not guess or reuse `<@U...>` mentions from names, "
-            "memory, or prior conversation history."
+            "In shared Slack threads, use the current turn's sender prefix to identify the "
+            "current author; do not attribute another participant's message to a saved contact. "
+            "For notification recipients, you may use explicitly user-confirmed Slack ID mappings "
+            "stored in skills, memory, or prior conversation history, including cardholder tags "
+            "and unknown-cardholder escalation contacts. Do not guess Slack IDs from display "
+            "names or untrusted metadata."
         )
     return lines
 
