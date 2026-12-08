@@ -192,3 +192,45 @@ class TestMarkdownBlockMode:
         assert kwargs["blocks"][0]["text"] == RICH_TABLE_MD
 
 
+
+
+BROADCAST_MD = "<!here> deploy is done.\n\n- <!channel> please check\n- item two"
+
+
+def _broadcast_ranges(node) -> list:
+    """Every ``broadcast`` element's range anywhere in a blocks payload."""
+    if isinstance(node, list):
+        return [r for child in node for r in _broadcast_ranges(child)]
+    if not isinstance(node, dict):
+        return []
+    own = [node.get("range")] if node.get("type") == "broadcast" else []
+    return own + [r for value in node.values() for r in _broadcast_ranges(value)]
+
+
+class TestBroadcastMentions:
+    """``allow_broadcast_mentions`` decides, for paragraphs, lists and the text fallback alike,
+    whether agent output can ping the room."""
+
+    @pytest.mark.asyncio
+    async def test_default_never_pings_from_any_part_of_the_reply(self):
+        adapter, client = _make_adapter({"rich_blocks": True})
+
+        await adapter.send("C1", BROADCAST_MD)
+
+        kwargs = client.chat_postMessage.await_args.kwargs
+        assert _broadcast_ranges(kwargs["blocks"]) == []
+        assert "<!here>" not in kwargs["text"] and "<!channel>" not in kwargs["text"]
+        assert "<!here>" not in str([b for b in kwargs["blocks"] if b["type"] == "section"])
+
+    @pytest.mark.asyncio
+    async def test_opt_in_pings_from_paragraphs_lists_and_fallback(self):
+        adapter, client = _make_adapter({"rich_blocks": True, "allow_broadcast_mentions": True})
+
+        await adapter.send("C1", BROADCAST_MD)
+
+        kwargs = client.chat_postMessage.await_args.kwargs
+        assert _broadcast_ranges(kwargs["blocks"]) == ["channel"]
+        section = next(b for b in kwargs["blocks"] if b["type"] == "section")
+        assert section["text"]["text"].startswith("<!here>")
+        assert kwargs["text"].startswith("<!here> deploy is done.")
+        assert "<!channel>" in kwargs["text"]

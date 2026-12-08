@@ -62,7 +62,7 @@ from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from gateway.session import SessionSource
 
 try:  # sibling modules; support both package and flat plugin-dir import
-    from .block_kit import render_blocks, sanitize_blocks
+    from .block_kit import render_blocks, sanitize_blocks, without_broadcasts
     from .adapter_slash_lane import SlashHandoffLanes
     from .adapter_slash_payload import slash_command_text, slash_thread_id
     from .adapter_reactions_context import slack_reactions_marker
@@ -77,7 +77,7 @@ except ImportError:  # pragma: no cover - plugin loaded outside package context
     from adapter_forwarded import (  # type: ignore
         append_forwards, files_with_forwarded, is_forward, own_bot_ids, shared_message_sections,
         slack_file_marker as _slack_file_marker)
-    from block_kit import render_blocks, sanitize_blocks  # type: ignore
+    from block_kit import render_blocks, sanitize_blocks, without_broadcasts  # type: ignore
     from adapter_slash_lane import SlashHandoffLanes  # type: ignore
     from adapter_slash_payload import slash_command_text, slash_thread_id  # type: ignore
     from adapter_reactions_context import slack_reactions_marker  # type: ignore
@@ -3120,10 +3120,17 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             return None
         try:
             blocks = render_blocks(content, mrkdwn_fn=self.format_message)
+            if not self._broadcast_mentions_allowed():
+                blocks = without_broadcasts(blocks)
             return sanitize_blocks(self._append_feedback_block(blocks))
         except Exception:  # pragma: no cover - renderer already guards itself
             logger.debug("[Slack] block render failed; using plain text", exc_info=True)
             return None
+
+    def _broadcast_mentions_allowed(self) -> bool:
+        """``extra.allow_broadcast_mentions``: whether agent output may ping ``<!here>``/``<!channel>``/
+        ``<!everyone>``. False on a config-less instance (``_standalone_format_mrkdwn``)."""
+        return getattr(self, "config", None) is not None and self._extra_flag("allow_broadcast_mentions")
 
     def format_tool_preview(self, preview) -> str:
         """Keep compact tool arguments out of mrkdwn emphasis conversion."""
@@ -3147,8 +3154,11 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             placeholders[key] = value
             return key
 
-        # <!everyone>/<!channel>/<!here> broadcast even from bots; escape the leading `<`.
-        text = _SLACK_SPECIAL_MENTION_RE.sub(lambda m: m.group(0).replace("<", "&lt;", 1), content)
+        # <!everyone>/<!channel>/<!here> broadcast even from bots; escape the leading `<` unless the
+        # operator opted in (an unescaped token is then kept intact by the entity-protection pass).
+        text = content
+        if not self._broadcast_mentions_allowed():
+            text = _SLACK_SPECIAL_MENTION_RE.sub(lambda m: m.group(0).replace("<", "&lt;", 1), content)
 
         def _protect_fence(m):
             # Slack renders the language tag literally, so drop it — only for a line-start
