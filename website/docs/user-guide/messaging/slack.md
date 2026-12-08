@@ -708,6 +708,64 @@ The gating options compose — each answers a different question:
 
 Rules of thumb: `strict_mention` is the broadest hammer; `thread_require_mention` quiets busy threads without touching top-level gating; `require_mention_channels` re-tightens individual channels on an otherwise free-response bot; `ignore_other_user_mentions` only skips messages explicitly addressed to another person. 1:1 DMs always respond and are unaffected by all of these.
 
+### Correlate alerts in logging channels (`alert_correlation`)
+
+An actual Slack `@here` broadcast wakes Hermes just like a direct mention. Direct bot mentions,
+`@here`, and configured mention patterns take the normal path immediately, even in a logging
+channel. Existing authorization, ignored-channel, bot-sender and delivery deduplication rules still
+apply. A plain word `here` is not an `@here` broadcast.
+
+Opt specific channels into incident digests instead of sending each unaddressed log to the agent:
+
+```yaml
+slack:
+  alert_correlation:
+    channels: [C0123456789]
+    socket_path: ~/.hermes/run/slack-alert-correlator/correlator.sock
+    window_seconds: 60
+    dependencies:
+      checkout: [postgres]
+      payments: [postgres]
+      postgres: []
+```
+
+`channels` defaults to an empty list (off). Set `channels: ["*"]` to match every public or
+private channel whose events Slack delivers to Hermes, excluding DMs. `window_seconds`
+defaults to 60 (range: 1–600).
+`dependencies` maps a service to its direct upstream dependencies. List standalone services with
+`[]`. The parser recognizes labels such as `service=checkout`, `service_name: checkout`, and
+`app=checkout` in message text and Slack blocks or attachments. Use one logging channel per
+environment when the same service names are reused across environments.
+
+The gateway batches alerts by workspace, channel, routed profile and Slack sender identity. Each
+digest gets its own agent session, separate from conversations with that sender. It groups alerts only when
+their Slack timestamps are close, their services match or have a common dependency, and their
+symptoms match (for example, connection errors or timeouts). Unlisted service labels can match
+within the same service but are not displayed; cross-service joins need the dependency map. Unaddressed
+posts are included even when no service or symptom is recognized. The configured Slack home
+channel is excluded. Each incident starts a separate turn expecting a reply in the original
+thread of its earliest alert with a genuine @mention, or its earliest alert if none has one.
+Incident replies never broadcast to the channel. Summaries include counts, recognized services,
+symptom categories and source timestamps, not raw logs or attachments. Direct messages to Hermes in the logging channel keep their current content; the
+gateway doesn't backfill raw thread history there. This is a local heuristic, not a root-cause
+determination. Pending windows are in memory and are lost on gateway shutdown.
+
+Restart the gateway after updating configuration. Bot-authored log feeds need `allow_bots: all`
+to admit unmentioned posts; the default bot policy is unchanged.
+
+Set `slack.alert_correlation.socket_path` to the standalone correlator's Unix socket
+(for example, `~/.hermes/run/slack-alert-correlator/correlator.sock`).
+The gateway retains Slack authorization and reply routing, batches normalized observations, and
+submits each window to the FastAPI service. Its response becomes the agent digest. Raw log text and
+Slack user identities are not sent to the service. If the configured service is unavailable, the
+gateway logs the failed window; it does not forward raw logs as a fallback. Mentions and `@here`
+continue on the direct path. If channels are configured without a socket, unaddressed alerts are
+not delivered. To disable correlation, clear `channels`.
+
+The FastAPI service, incident grouping code, and PM2 launcher live in the separate
+`tank-slack-correlator` repository. Run `pm2 logs slack-alert-correlator` to see correlation
+counts by channel and request. The service binds only to a Unix socket in an owner-only directory.
+
 ### Accepting messages from other bots (`allow_bots`)
 
 By default Hermes ignores every message authored by another Slack bot or app (including Workflow Builder posts). For multi-agent workspaces — several Hermes instances or peer bots collaborating in one channel — opt in with `allow_bots`:

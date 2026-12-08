@@ -145,6 +145,10 @@ class MessageEvent:
     # display data only, never a path. Appended for positional compat.
     media_filenames: list[str] = field(default_factory=list)
 
+    # Set by the adapter for a report it constructs from authorized platform events,
+    # never from inbound text or metadata. Reports are not bot conversational turns.
+    adapter_generated_report: bool = False
+
     # Process-local admission receipt, never routing metadata or execution acknowledgement.
     _gateway_accepted: bool = field(default=False, init=False, repr=False, compare=False)
     # Set when ``admit_internal_event`` hands its producer a receipt before any drain began. The

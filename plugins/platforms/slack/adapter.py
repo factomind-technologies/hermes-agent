@@ -59,6 +59,7 @@ from gateway.platforms.base import (
     cache_document_from_bytes_async, cache_video_from_bytes_async,
 )
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
+from gateway.session import SessionSource
 
 try:  # sibling modules; support both package and flat plugin-dir import
     from .block_kit import render_blocks, sanitize_blocks
@@ -68,6 +69,7 @@ try:  # sibling modules; support both package and flat plugin-dir import
     from .adapter_socket_lifecycle import SlackSocketLifecycleMixin
     from .adapter_vault_code import SlackVaultCodeMixin
     from .adapter_image_batch import collect_image_uploads
+    from .alert_client import INCIDENT_THREAD_PREFIX, CorrelationConfig, SlackAlertClient
     from .adapter_forwarded import (
         append_forwards, files_with_forwarded, is_forward, own_bot_ids, shared_message_sections,
         slack_file_marker as _slack_file_marker)
@@ -82,6 +84,7 @@ except ImportError:  # pragma: no cover - plugin loaded outside package context
     from adapter_socket_lifecycle import SlackSocketLifecycleMixin  # type: ignore
     from adapter_vault_code import SlackVaultCodeMixin  # type: ignore
     from adapter_image_batch import collect_image_uploads  # type: ignore
+    from alert_client import INCIDENT_THREAD_PREFIX, CorrelationConfig, SlackAlertClient  # type: ignore
 
 
 logger = logging.getLogger(__name__)
@@ -379,9 +382,13 @@ def _collect_slack_block_mentions(blocks: list) -> list:
         if not isinstance(node, dict):
             return
         node_type = node.get("type")
-        quoted = in_quote or node_type == "rich_text_quote"
+        quoted = in_quote or node_type in {"rich_text_quote", "rich_text_preformatted"}
         if node_type == "user" and not quoted and node.get("user_id", ""):
             mentions.append(f"<@{node['user_id']}>")
+        if node_type == "broadcast" and not quoted and node.get("range") in {"here", "channel", "everyone"}:
+            mentions.append(f"<!{node['range']}>")
+        if node_type == "usergroup" and not quoted and node.get("usergroup_id"):
+            mentions.append(f"<!subteam^{node['usergroup_id']}>")
         for key in ("elements", "element"):
             child = node.get(key)
             if child is not None:
@@ -401,7 +408,7 @@ def _slack_mention_detection_text(event: dict) -> str:
     blocks (#52387), so a genuine Block-Kit-only mention reaches the gates while quoted/forwarded mentions
     stay ignored.
     """
-    flat = event.get("text", "") or ""
+    flat = _slack_unquoted_text(event.get("text") or "")
     blocks = event.get("blocks")
     extra = [m for m in _collect_slack_block_mentions(blocks) if m not in flat] if blocks else []
     return (flat.strip() + "\n" + " ".join(extra)).strip() if extra else flat
@@ -411,15 +418,15 @@ def _rewrite_known_bang_command(text: str) -> str:
     """Rewrite a known leading ``!cmd`` to the gateway ``/cmd`` form."""
     if not text.startswith("!"):
         return text
-    try:
-        from hermes_cli.commands import is_command_on_input
-        first_token = text[1:].split(maxsplit=1)[0]
-        cmd_name = first_token.split("@", 1)[0].lower()
-        if cmd_name and "/" not in cmd_name and is_command_on_input(cmd_name):
-            return "/" + text[1:]
-    except Exception:  # pragma: no cover - defensive
-        pass
-    return text
+    return "/" + text[1:] if _is_recognized_slack_command(text) else text
+
+
+def _is_recognized_slack_command(text: str) -> bool:
+    from hermes_cli.commands import is_command_on_input
+
+    tokens = text[1:].split(maxsplit=1)
+    cmd_name = tokens[0].split("@", 1)[0].lower() if tokens else ""
+    return bool(cmd_name and "/" not in cmd_name and is_command_on_input(cmd_name))
 
 
 def _slack_permalink_path(channel_id: str | None, message_ts: str | None) -> str:
@@ -654,6 +661,8 @@ _SLACK_MRKDWN_LINK_RE = re.compile(r"<([a-zA-Z][a-zA-Z0-9+.\-]*:[^>|]+)(?:\|([^>
 #: Optional label Slack adds to a mention in flat text while blocks carry the bare id
 #: (``<@U…|name>``, ``<#C…|general>``, ``<!subteam^S…|@marketing>``, ``<!here|@here>``).
 _SLACK_ENTITY_LABEL_RE = re.compile(r"<([@#!][^>|]*)\|[^>]*>")
+_SLACK_HERE_RE = re.compile(r"<!here(?:\|[^>]*)?>")
+_SLACK_INCIDENT_MENTION_RE = re.compile(r"<(?:@[UW][A-Z0-9]+|!subteam\^S[A-Z0-9]+|!(?:here|channel|everyone))(?:\|[^>]*)?>")
 _SLACK_FENCED_CODE_RE = re.compile(r"(?<!`)\n*```[ \t]*\n?(.*?)\n?[ \t]*```\n*(?!`)", re.DOTALL)
 _SLACK_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
 _SLACK_DATE_RE = re.compile(r"<!date\^([^>|]*)(?:\|([^>]*))?>")
@@ -663,6 +672,20 @@ _SLACK_PERMALINK_RE = re.compile(r"https?://[^\s/]+/(archives/[A-Za-z0-9]+/p\d+)
 _SLACK_INLINE_STYLE_RE = re.compile(r"([*_~])([^\n]+?)\1")
 _SLACK_HTML_ENTITY_RE = re.compile(r"&(amp|lt|gt);")
 _SLACK_HTML_ENTITIES = {"amp": "&", "lt": "<", "gt": ">"}
+
+
+def _slack_unquoted_text(text: str) -> str:
+    """Only authored, non-code text can explicitly address the bot."""
+    if "`" in text:
+        text = _SLACK_INLINE_CODE_RE.sub(" ", _SLACK_FENCED_CODE_RE.sub("\n", text))
+    lines = []
+    for line in text.splitlines():
+        trimmed = line.lstrip()
+        if trimmed.startswith((">>>", "&gt;&gt;&gt;")):
+            break
+        if not trimmed.startswith((">", "&gt;")):
+            lines.append(line)
+    return "\n".join(lines)
 
 
 def _unescape_slack_entities(text: str) -> str:
@@ -1774,6 +1797,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                 return False
             lock_acquired = True
             self._running = False
+            await self._alert_client.close()
             # Cancel AND await the old watchdog so it can't see _running=False,
             # exit, and leave no monitor behind.
             await self._cancel_socket_watchdog("[Slack] Prior watchdog task failed while stopping")
@@ -1800,6 +1824,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             # task); on failure keep it False so ``finally`` releases the lock.
             try:
                 self._start_socket_mode_handler()
+                self.__dict__.pop("_alert_client", None)
                 self._running = True
                 self._ensure_socket_watchdog()
             except Exception:
@@ -1877,6 +1902,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
     async def disconnect(self) -> None:
         """Disconnect from Slack."""
         self._running = False
+        await self._alert_client.close()
         # Seal dangling native streams so no live-typing indicator survives a restart.
         for key, stream in list(self._active_streams.items()):
             await self._seal_stream(key, stream)
@@ -2223,7 +2249,11 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                 # stay stuck on "is thinking..." (#24117).
                 return SendResult(success=True)
             thread_ts = self._resolve_thread_ts(reply_to, metadata)
-            last_result = await self._post_chunks(chat_id, team_id, content, formatted, thread_ts)
+            incident_reply = str((metadata or {}).get("thread_id") or "").startswith(INCIDENT_THREAD_PREFIX)
+            if incident_reply and not thread_ts:
+                return SendResult(success=False, error="[TSC-5] Incident reply has no original thread")
+            last_result = await self._post_chunks(
+                chat_id, team_id, content, formatted, thread_ts, suppress_broadcast=incident_reply)
             # Clear Slack Assistant status as soon as the final message is posted.
             if thread_ts:
                 await self.stop_typing(chat_id, metadata=metadata)
@@ -2251,14 +2281,15 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                 retry_after=self._retry_after_from_exc(e) if _retryable else None)
 
     async def _post_chunks(
-        self, chat_id: str, team_id: str, content: str, formatted: str, thread_ts: Optional[str]
+        self, chat_id: str, team_id: str, content: str, formatted: str, thread_ts: Optional[str],
+        *, suppress_broadcast: bool = False,
     ) -> Any:
         """``chat.postMessage`` each ``MAX_MESSAGE_LENGTH`` chunk; returns the last response.
         Block Kit only for single-chunk messages (a >39k response is pathological for the 50-block /
         3000-char limits); ``text`` stays the notification/accessibility fallback. With
         ``reply_broadcast`` only the first chunk is also posted to the main channel."""
         chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
-        broadcast = self.config.extra.get("reply_broadcast", False)
+        broadcast = not suppress_broadcast and self.config.extra.get("reply_broadcast", False)
         blocks = self._maybe_blocks(content) if len(chunks) == 1 else None
         last_result = None
         for i, chunk in enumerate(chunks):
@@ -2873,6 +2904,9 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
     ) -> Optional[str]:
         """thread_ts for an API call: metadata thread_id (parent ts) over reply_to (may be a child
         ts). With ``reply_in_thread: false`` top-level messages get flat replies."""
+        thread_id = str((metadata or {}).get("thread_id") or "")
+        if thread_id.startswith(INCIDENT_THREAD_PREFIX):
+            return thread_id.partition("/")[2] or None
         # Inbound sets metadata.thread_id to the message's own ts for top-level messages
         # (session keying), so thread_id == reply_to means a synthetic thread → reply flat.
         if not self.config.extra.get("reply_in_thread", True):
@@ -4518,7 +4552,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             # Mentions may live only in Block Kit, not the flat text.
             # See #52387.
             text_check = _slack_mention_detection_text(event)
-            if self._bot_user_id and f"<@{self._bot_user_id}>" not in text_check:
+            if self._bot_user_id and not self._slack_message_mentions_self(text_check, {self._bot_user_id}):
                 logger.debug(
                     "[Slack] Dropping bot message under allow_bots=mentions: "
                     "no <@%s> mention in flat text or blocks", self._bot_user_id)
@@ -4557,12 +4591,20 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             logger.info("[Slack] Ignoring event with no authenticated workspace: type=%s channel=%s",
                         event.get("type"), event.get("channel", ""))
             return None
+        if event.get("subtype") == "message_deleted":
+            channel = event.get("channel", "")
+            if self._alert_client.accepts(channel):
+                self._alert_client.discard(dedup_team_id, channel, str(event.get("deleted_ts") or ""))
+            return None
         if event_ts and self._dedup.is_duplicate(self._workspace_event_id(dedup_team_id, event_ts)):
             return None
         channel_id = event.get("channel", "")
         if self._is_ignored_channel(channel_id):
             logger.info("[Slack] Ignoring message in configured ignored channel %s", channel_id)
             return None
+        if event.get("_slack_changed_event_ts") and self._alert_client.accepts(channel_id):
+            event["_hermes_replaces_pending_alert"] = self._alert_client.discard(
+                dedup_team_id, channel_id, str(event.get("ts") or ""))
         # A Slack Connect external-org user can DM the bot even though their home workspace
         # never installed it. Their DM event carries the sender's org as the inner ``team``,
         # while the envelope resolves to our install, so mismatch means foreign-org sender
@@ -4618,7 +4660,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         Such posts would otherwise re-trigger via old thread mentions or active sessions and cause
         agent-agent loops. Under ``mentions`` only the current text counts as a summons."""
         if not user_id or user_id == bot_uid:
-            return False
+            return bool(user_id and user_id == bot_uid)
         sender_is_bot_user = self._event_declares_bot_sender(event)
         if not sender_is_bot_user:
             sender_is_bot_user = await self._resolve_user_is_bot(
@@ -4630,13 +4672,14 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
 
     def _apply_bot_mention(
         self, text: str, original_text: str, command_probe_text: str, is_command_text: bool,
-        bot_uid: str, thread_ts: Optional[str], team_id: str) -> tuple[str, str, str, bool]:
+        bot_uid: Optional[str], thread_ts: Optional[str], team_id: str) -> tuple[str, str, str, bool]:
         """Strip our mention, re-probe for a command hidden behind it, remember the thread.
         Returns updated ``(text, original_text, command_probe_text, is_command_text)``."""
-        text = text.replace(f"<@{bot_uid}>", "").strip()
+        mention = re.compile(rf"<@{re.escape(bot_uid)}(?:\|[^>]*)?>") if bot_uid else None
+        text = mention.sub("", text).strip() if mention else text
         # Re-probe commands on the canonical text (block-augmented text would leak quoted text
         # into arguments): handles ``@bot !cmd`` / ``@bot /cmd``.
-        mention_stripped = original_text.replace(f"<@{bot_uid}>", "").strip()
+        mention_stripped = mention.sub("", original_text).strip() if mention else original_text
         command_text = (
             mention_stripped
             if mention_stripped.startswith("/")
@@ -4653,8 +4696,59 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             self._register_mentioned_thread(thread_ts, team_id=team_id)
         return text, original_text, command_probe_text, is_command_text
 
+    @functools.cached_property
+    def _alert_client(self) -> SlackAlertClient[SessionSource]:
+        config = CorrelationConfig.parse(self.config.extra.get("alert_correlation"))
+        return SlackAlertClient(config)
+
+    async def _is_incident_channel(self, channel_id: str, team_id: str) -> bool:
+        if not self._alert_client.accepts(channel_id):
+            return False
+        home = self.config.home_channel
+        if not home or not home.chat_id:
+            return True
+        if re.fullmatch(r"[CG][A-Z0-9]+", home.chat_id):
+            return channel_id != home.chat_id
+        name = await self._resolve_channel_name(channel_id, team_id=team_id)
+        if name == channel_id:
+            logger.warning("[TSC-6] Cannot verify channel name for incident routing: channel=%s", channel_id)
+            return False
+        return name != home.chat_id.removeprefix("#")
+
+    def _collect_alert(self, client: SlackAlertClient[SessionSource], event: dict, *, channel_id: str, team_id: str, user_id: str, ts: str,
+                       sender_is_bot: bool, text: str, mention_text: str) -> None:
+        """Resolve each alert's route before bucketing, without fetching Slack history or files."""
+        allowed_channels = self._slack_allowed_channels()
+        if allowed_channels and channel_id not in allowed_channels:
+            return
+        source = self.build_source(
+            chat_id=channel_id, chat_type="group", user_id=user_id, user_name="Slack incident digest",
+            thread_id=event.get("thread_ts"), scope_id=team_id, message_id=ts, is_bot=sender_is_bot)
+        raw_blocks = event.get("blocks") or []
+        blocks = _extract_text_from_slack_blocks(raw_blocks)
+        section_text = "\n".join(
+            _slack_str_field(field, "text") for block in raw_blocks
+            if isinstance(block, dict) and block.get("type") in {"section", "header"}
+            for field in [block.get("text"), *(block.get("fields") or [])]
+            if isinstance(field, dict))
+        attachments = _extract_text_from_slack_attachments([
+            att for att in (event.get("attachments") or [])
+            if isinstance(att, dict) and not att.get("is_msg_unfurl") and not is_forward(att)
+        ])
+        text = "\n".join((text, blocks, section_text, attachments))
+        principal = user_id or str(event.get("bot_id") or event.get("app_id") or "")
+        if principal:
+            client.add(source, text, self._deliver_alert_digest, principal=principal,
+                       has_mention=bool(_SLACK_INCIDENT_MENTION_RE.search(mention_text)))
+
+    async def _deliver_alert_digest(self, source: SessionSource, text: str, lane: str, anchor: str) -> None:
+        await self.handle_message(MessageEvent(
+            text=text, source=source, message_id=lane, reply_anchor_override=anchor,
+            reply_expected=True, allow_gateway_control=False, adapter_generated_report=True))
+
     async def _handle_slack_message_impl(self, event: dict, payload: Optional[dict] = None) -> None:
         """Handle an incoming Slack message event."""
+        alert_client = self._alert_client
         accepted = await self._prefilter_inbound(event, payload)
         if accepted is None:
             return
@@ -4666,17 +4760,6 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         if command_probe_text != original_text.lstrip():
             original_text = command_probe_text
         is_command_text = command_probe_text.startswith("/")
-        text = original_text
-        # Quoted/forwarded block text is absent from flat ``text``. Skipped for commands: after
-        # the ``!``→``/`` rewrite it no longer dedupes and would become bogus arguments.
-        blocks = event.get("blocks")
-        if blocks and not is_command_text:
-            text = self._append_block_text(
-                text, blocks, self._team_bot_user_ids.get(dedup_team_id, self._bot_user_id) or "")
-        # Forwards (``is_share``) carry the content the user is pointing at; unfurls are previews.
-        text = append_forwards(text, event.get("attachments"), _extract_text_from_slack_blocks,
-                               own_bot_ids(self._bot_user_id, self._team_bot_user_ids))
-        text = self._append_link_unfurls(text, event.get("attachments") or [])
         ts = event.get("ts", "")
         outer_team_id = dedup_team_id
         assistant_meta = self._lookup_assistant_thread_metadata(
@@ -4697,6 +4780,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             self._remember_channel_team(channel_id, team_id)
         channel_type = event.get("channel_type", "") or ("im" if channel_id.startswith("D") else "")
         is_dm = channel_type in {"im", "mpim"}  # Both 1:1 and group DMs
+        correlate = not is_dm and await self._is_incident_channel(channel_id, team_id)
+        logging_channel = correlate and alert_client.is_logging_channel(channel_id)
         if is_dm and self._slack_disable_dms():
             logger.info(
                 "[Slack] Ignoring DM because Slack DMs are disabled: channel=%s user=%s",
@@ -4715,7 +4800,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         # differ when only the outer payload carries it; this then makes _peer_bot_drop's
         # users.info lookup earlier instead of adding one.
         sender_is_bot = self._event_declares_bot_sender(event) or bool(
-            user_id and not event.get("client_msg_id") and await self._resolve_user_is_bot(
+            user_id and (correlate or not event.get("client_msg_id")) and await self._resolve_user_is_bot(
                 user_id, chat_id=channel_id, team_id=team_id))
         if self._early_reject_unauthorized(
                 user_id, channel_id, is_dm, thread_id=thread_ts, is_bot=sender_is_bot):
@@ -4723,9 +4808,10 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         bot_uid = self._team_bot_user_ids.get(team_id, self._bot_user_id)
         # Mentions may live only in Block Kit blocks.
         # See #52387.
-        routing_text = _slack_mention_detection_text(event) or original_text or ""
+        routing_text = _slack_mention_detection_text(event)
         is_mentioned = bool(
-            (bot_uid and f"<@{bot_uid}>" in routing_text)
+            (bot_uid and self._slack_message_mentions_self(routing_text, {bot_uid}))
+            or _SLACK_HERE_RE.search(routing_text)
             or self._slack_message_matches_mention_patterns(routing_text))
         event_thread_ts = event.get("thread_ts")
         is_thread_reply = bool(event_thread_ts and event_thread_ts != ts)
@@ -4734,6 +4820,24 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         force_process = bool(event.get("_hermes_force_process"))
         if await self._peer_bot_drop(event, user_id, bot_uid, channel_id, team_id, is_mentioned):
             return
+        if correlate and not (is_mentioned or force_process
+                              or (is_command_text and _is_recognized_slack_command(command_probe_text))):
+            if self._running and (user_id or sender_is_bot) and (
+                    not event.get("_slack_changed_event_ts") or event.get("_hermes_replaces_pending_alert")):
+                self._collect_alert(
+                    alert_client, event, channel_id=channel_id, team_id=team_id, user_id=user_id, ts=ts,
+                    sender_is_bot=sender_is_bot, text=original_text, mention_text=routing_text)
+            return
+        text = original_text
+        # Quoted/forwarded block text is absent from flat ``text``. Skipped for commands: after
+        # the ``!``→``/`` rewrite it no longer dedupes and would become bogus arguments.
+        blocks = event.get("blocks")
+        if blocks and not is_command_text:
+            text = self._append_block_text(text, blocks, bot_uid or "")
+        # Forwards (``is_share``) carry the content the user is pointing at; unfurls are previews.
+        text = append_forwards(text, event.get("attachments"), _extract_text_from_slack_blocks,
+                               own_bot_ids(self._bot_user_id, self._team_bot_user_ids))
+        text = self._append_link_unfurls(text, event.get("attachments") or [])
         if (
             not is_one_to_one_dm and bot_uid and not await self._channel_gate_allows(
             channel_id=channel_id, routing_text=routing_text, bot_uid=bot_uid,
@@ -4741,24 +4845,20 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             event_thread_ts=event_thread_ts, user_id=user_id, team_id=team_id, is_dm=is_dm,
             force_process=force_process)):
             return
-        # Claim the message ts HERE: a link unfurl emits `message_changed` with a different event
-        # ts, so only the `_processed_message_ts` guard stops a duplicate turn, and it must be set
-        # before the slow enrichment awaits. Claiming before the filters would let an ignored
-        # original block a later "@bot" edit from summoning the bot.
-        _claim_ts = str(event.get("ts") or "")
-        if _claim_ts:
-            self._remember_processed_message_ts(_claim_ts)
+        # Claim before slow enrichment so unfurls cannot take a second turn. Filtered originals
+        # (including alerts) do not claim the ts: a later edit can still summon the bot.
+        if ts:
+            self._remember_processed_message_ts(ts)
         if is_mentioned:
             text, original_text, command_probe_text, is_command_text = self._apply_bot_mention(
                 text, original_text, command_probe_text, is_command_text, bot_uid, thread_ts,
                 team_id)
-        # Thread history stays out of ``text``: prepending would push a command off char zero.
-        (
-            channel_context, thread_root_media_urls, thread_root_media_types,
-        ) = await self._hydrate_thread_context(
-            channel_id=channel_id, event_thread_ts=event_thread_ts, ts=ts, user_id=user_id,
-            team_id=team_id, is_thread_reply=is_thread_reply, is_mentioned=is_mentioned,
-            is_dm=is_dm)
+        # Backfilling a logging thread would reintroduce the raw feed beside a direct mention.
+        channel_context, thread_root_media_urls, thread_root_media_types = None, [], []
+        if not logging_channel:
+            channel_context, thread_root_media_urls, thread_root_media_types = await self._hydrate_thread_context(
+                channel_id=channel_id, event_thread_ts=event_thread_ts, ts=ts, user_id=user_id,
+                team_id=team_id, is_thread_reply=is_thread_reply, is_mentioned=is_mentioned, is_dm=is_dm)
         # Thread-root media is delivered ahead of the trigger message's own files.
         media_urls, media_types, media_text_inlined, text = await self._collect_inbound_media(
             event, channel_id, team_id, text, thread_root_media_urls, thread_root_media_types)
@@ -5577,7 +5677,6 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         auth_fn = self._runner_auth_fn()
         if callable(auth_fn):
             try:
-                from gateway.session import SessionSource
                 source = SessionSource(
                     platform=Platform.SLACK, chat_id=str(channel_id or normalized_user_id),
                     chat_type=chat_type, user_id=normalized_user_id,
@@ -6546,7 +6645,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
 
     def _slack_message_mentions_self(self, text: str, self_uids: set) -> bool:
         """True when ``text`` @-mentions this bot anywhere, in either ``<@U123>`` or
-        ``<@U123|name>`` form (``is_mentioned`` only recognises the former)."""
+        ``<@U123|name>`` form."""
         return bool(text) and any(
             re.search(rf"<@{re.escape(uid)}(?:\|[^>]*)?>", text) for uid in self_uids)
 
@@ -7036,7 +7135,10 @@ _YAML_BRIDGE = (  # (yaml key, env var, kind) for apply_yaml_bridge
 def _apply_yaml_config(yaml_cfg: dict, slack_cfg: dict) -> dict | None:
     """``apply_yaml_config_fn`` (#24849): ``slack:`` YAML keys → ``SLACK_*`` env (explicit env wins; skipped
     under a multiplexed secondary profile's scope) + ``PlatformConfig.extra`` (extra-first readers)."""
-    return _apply_yaml_bridge(slack_cfg, _YAML_BRIDGE)
+    extra = _apply_yaml_bridge(slack_cfg, _YAML_BRIDGE) or {}
+    if "alert_correlation" in slack_cfg:
+        extra["alert_correlation"] = slack_cfg["alert_correlation"]
+    return extra or None
 
 
 _is_connected = _env_is_connected("SLACK_BOT_TOKEN")

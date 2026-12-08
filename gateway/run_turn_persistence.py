@@ -730,7 +730,8 @@ class GatewayTurnPersistenceMixin:
             event, source, session_entry, session_key, run_generation,
             agent_result, agent_messages, response, footer_line, intentional_silence,
         )
-        if (delivered or agent_result.get("already_sent")) and not intentional_silence:
+        if ((delivered or agent_result.get("already_sent")) and not intentional_silence
+                and getattr(event, "adapter_generated_report", False) is not True):
             self._note_bot_reply(source)
         self._hold_bot_chain_after_failure(source, agent_result)
         if isinstance(agent_result.get("usage_limit"), dict):

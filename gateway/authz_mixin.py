@@ -839,6 +839,7 @@ class GatewayAuthorizationMixin:
         is_bot = bool(getattr(source, "is_bot", False))
         # A committed admission re-enters the handler to execute; ingress already judged that message.
         if executing_admission.get() or getattr(event, "internal", False) or (
+                getattr(event, "adapter_generated_report", False) is True) or (
                 not is_bot and not self._bot_loop_guard_instance().tracking_chains):
             return True
         allowed, state = self._under_authorization_profile(source, lambda: self._bot_loop_guard_instance().chain_admit(
