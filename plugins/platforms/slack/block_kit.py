@@ -109,6 +109,19 @@ def _mention_element(body: str) -> Optional[dict[str, Any]]:
     return None
 
 
+def without_broadcasts(node: Any) -> Any:
+    """Copy of a blocks payload with each ``broadcast`` element replaced by its literal token
+    (``<!here>``) as plain text. rich_text does not parse mrkdwn, so the token is shown and pings no
+    one: the rich_text counterpart of the escape ``SlackAdapter.format_message`` applies to mrkdwn."""
+    if isinstance(node, list):
+        return [without_broadcasts(child) for child in node]
+    if not isinstance(node, dict):
+        return node
+    if node.get("type") == "broadcast":
+        return {"type": "text", "text": f"<!{node.get('range', 'here')}>"}
+    return {key: without_broadcasts(value) for key, value in node.items()}
+
+
 def _inline_elements(text: str) -> list[dict[str, Any]]:
     """Parse a run of inline markdown into rich_text section child elements.
     Produces ``text`` elements (optionally styled bold/italic/strike/code) and ``link`` elements.
