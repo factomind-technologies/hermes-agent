@@ -4284,10 +4284,10 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         self, *, channel_id: str, routing_text: str, bot_uid: str, is_mentioned: bool,
         is_thread_reply: bool, event_thread_ts, user_id: str, team_id: str, is_dm: bool,
         force_process: bool) -> bool:
-        """Channel/MPIM gate: respond in a free-response channel (still gated by
-        ``thread_require_mention``), when @mentioned, or when a wake check passes. Always silent
-        outside ``allowed_channels`` or when addressed to another user; ``force_process`` skips only
-        the mention rule."""
+        """Channel/MPIM gate after the thread-specific mention check. Respond in a free-response
+        channel, when @mentioned, or when a wake check passes. Always silent outside
+        ``allowed_channels`` or when addressed to another user; ``force_process`` skips only
+        the remaining mention rule."""
         allowed_channels = self._slack_allowed_channels()
         if allowed_channels and channel_id not in allowed_channels:
             logger.debug("[Slack] Ignoring message in non-allowed channel: %s", channel_id)
@@ -4300,18 +4300,11 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             logger.debug(
                 "[Slack] Ignoring message addressed to another user in channel %s", channel_id)
             return False
-        thread_gated = self._slack_thread_require_mention() and is_thread_reply and not is_mentioned
         if force_process:
             return True
         free_channel = self._slack_is_free_channel(channel_id)
         if not free_channel and self._slack_strict_mention() and not is_mentioned:
             return False  # Strict mode: ignore until @-mentioned again
-        if thread_gated:
-            logger.debug(
-                "[Slack] Ignoring thread reply without mention "
-                "(thread_require_mention=true): channel=%s thread_ts=%s", channel_id,
-                event_thread_ts)
-            return False
         if free_channel:
             return True
         if not is_mentioned:
@@ -4819,13 +4812,22 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         # Mentions may live only in Block Kit blocks.
         # See #52387.
         routing_text = _slack_mention_detection_text(event)
-        is_mentioned = bool(
-            (bot_uid and self._slack_message_mentions_self(routing_text, {bot_uid}))
-            or _SLACK_HERE_RE.search(routing_text)
-            or self._slack_message_matches_mention_patterns(routing_text))
+        direct_mention = bool(bot_uid and self._slack_message_mentions_self(routing_text, {bot_uid}))
         event_thread_ts = event.get("thread_ts")
         is_thread_reply = bool(event_thread_ts and event_thread_ts != ts)
-        # Internal triggers (reactions) skip the mention requirement but NOT
+        # Gate shared-surface thread replies before either conversational dispatch or incident
+        # collection. A broadcast or custom wake pattern is not a direct mention of this bot.
+        if (is_thread_reply and not is_one_to_one_dm
+                and self._slack_thread_require_mention() and not direct_mention):
+            logger.debug(
+                "[Slack] Ignoring thread reply without direct mention "
+                "(thread_require_mention=true): channel=%s thread_ts=%s", channel_id, event_thread_ts)
+            return
+        is_mentioned = bool(
+            direct_mention
+            or _SLACK_HERE_RE.search(routing_text)
+            or self._slack_message_matches_mention_patterns(routing_text))
+        # Internal triggers (reactions) skip the remaining mention requirement but NOT
         # allowed_channels or user authorization.
         force_process = bool(event.get("_hermes_force_process"))
         if await self._peer_bot_drop(event, user_id, bot_uid, channel_id, team_id, is_mentioned):
