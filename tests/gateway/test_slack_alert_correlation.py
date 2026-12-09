@@ -88,6 +88,34 @@ async def test_slack_forwards_normalized_windows_before_agent_ingress(correlator
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reply_text", [
+    "follow-up without a mention",
+    "<@UOTHER> please check this",
+    "<!here> please check this",
+    "> <@U123BOT> quoted message\nfollow-up",
+    "`<@U123BOT>` in code",
+    "hey tank, please check this",
+])
+async def test_thread_mention_gate_runs_before_incident_correlation(correlator_api, reply_text):
+    adapter = make_adapter()
+    adapter.config.extra.update({"thread_require_mention": True, "mention_patterns": ["hey tank"]})
+    adapter.handle_message = AsyncMock()
+    try:
+        await adapter._handle_slack_message(message("100.001", "service=postgres disk full"))
+        await adapter._handle_slack_message(message("100.002", reply_text, thread_ts="100.001"))
+        await adapter._handle_slack_message(message(
+            "100.003", f"<@{BOT}> what changed?", thread_ts="100.001"))
+        await asyncio.wait_for(asyncio.gather(*adapter._alert_client._tasks), timeout=3)
+        correlator_api.assert_awaited_once()
+        assert [item.ts for item in correlator_api.await_args.args[3]] == ["100.001"]
+        direct, digest = [call.args[0] for call in adapter.handle_message.await_args_list]
+        assert direct.text == "what changed?" and direct.source.thread_id == "100.001"
+        assert digest.adapter_generated_report and digest.reply_anchor_override == "100.001"
+    finally:
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
 async def test_unmentioned_app_incidents_reach_gateway_admission_in_their_own_threads(correlator_api):
     adapter = make_adapter()
     runner = object.__new__(GatewayRunner)
