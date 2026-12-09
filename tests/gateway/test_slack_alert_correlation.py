@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from gateway.config import PlatformConfig
+from gateway.config import HomeChannel, Platform, PlatformConfig
 from gateway.bot_loop_guard import BotLoopGuard, BotLoopGuardSettings
 from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner
@@ -80,7 +80,7 @@ async def test_slack_forwards_normalized_windows_before_agent_ingress(correlator
         assert "raw-secret" not in repr(observations)
         assert digest.raw_message is None
         assert digest.source.chat_id == CHANNEL
-        assert digest.reply_expected is True
+        assert digest.reply_expected is False
         assert not digest.allow_gateway_control
         assert delivered.empty()
     finally:
@@ -129,7 +129,7 @@ async def test_unmentioned_app_incidents_reach_gateway_admission_in_their_own_th
     async def admit(event):
         if await runner._hm_admit_event(event) is not None:
             assert event.source.is_bot and event.source.user_id is None
-            assert event.reply_expected is True and not event.allow_gateway_control
+            assert event.reply_expected is False and not event.allow_gateway_control
             admitted.append(adapter._resolve_thread_ts(
                 event.reply_anchor_override, {"thread_id": event.source.thread_id}))
 
@@ -192,6 +192,113 @@ async def test_digest_keeps_unmarked_posts_and_labels_bot_block_text(correlator_
         assert (observation.symptom, observation.service) == ("disk pressure", "postgres")
         assert {delivered.get_nowait().source.is_bot for _ in range(2)} == {False, True}
         assert delivered.empty()
+    finally:
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_opted_in_app_alert_carries_original_root_evidence_not_sent_to_correlator(correlator_api):
+    adapter = make_adapter()
+    adapter.config.extra["alert_correlation"]["source_evidence_channels"] = [CHANNEL]
+    adapter.handle_message = AsyncMock()
+    text = "feed01 | hyperliquid:MANTA/USDC:USDC | 55619 | Feed delayed (32.4s). BBA mismatch persists."
+    url_credential = "opaque-credential-761452"
+    try:
+        await adapter._handle_slack_message({
+            "type": "message", "subtype": "bot_message", "bot_id": "B123MONITOR",
+            "channel": CHANNEL, "channel_type": "channel", "ts": "100.001",
+            "text": f"{text} https://example.invalid/chart?access_token={url_credential}&view=1",
+        })
+        await adapter._handle_slack_message(message("100.002", "not a root", thread_ts="100.001"))
+        await asyncio.wait_for(asyncio.gather(*adapter._alert_client._tasks), timeout=3)
+        submitted = correlator_api.await_args
+        assert submitted is not None
+        observations = submitted.args[3]
+        assert [item.ts for item in observations] == ["100.001"]
+        assert text not in repr(observations)
+        adapter.handle_message.assert_awaited_once()
+        digest = adapter.handle_message.await_args.args[0]
+        assert digest.reply_anchor_override == "100.001"
+        assert '"ts":"100.001"' in digest.text and '"thread_ts":null' in digest.text
+        assert '"channel":"CLOGS"' in digest.text and text in digest.text
+        assert url_credential not in digest.text and "view=1" in digest.text
+        assert digest.raw_message is None and not digest.allow_gateway_control
+    finally:
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_human_alert_in_opted_in_channel_has_no_source_evidence():
+    adapter = make_adapter()
+    adapter.config.extra["alert_correlation"]["source_evidence_channels"] = [CHANNEL]
+    adapter.handle_message = AsyncMock()
+    try:
+        await adapter._handle_slack_message(message("100.001", "Job Notifier: disk full; source-only text"))
+        await asyncio.wait_for(asyncio.gather(*adapter._alert_client._tasks), timeout=3)
+        adapter.handle_message.assert_awaited_once()
+        assert adapter.handle_message.await_args is not None
+        digest = adapter.handle_message.await_args.args[0]
+        assert digest.reply_anchor_override == "100.001"
+        assert "Slack adapter source evidence" not in digest.text
+        assert "source-only text" not in digest.text
+    finally:
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("assignment", [
+    "password=sample-db-value",
+    'password="sample-db-value with spaces"',
+    "password=`sample-db-value with spaces`",
+    "db_password=sample-db-value id_token=sample-id-value",
+    "DB-PASSWORD=sample-db-value PRIVATE_KEY=sample-id-value",
+    "db_password: sample-db-value id_token: sample-id-value",
+    "dbPassword=sample-db-value idToken=sample-id-value",
+    '"dbPassword": "sample-db-value", "IDToken": "sample-id-value"',
+])
+async def test_source_evidence_redacts_credentials_alongside_https_link(assignment):
+    adapter = make_adapter()
+    adapter.config.extra["alert_correlation"]["source_evidence_channels"] = [CHANNEL]
+    adapter.handle_message = AsyncMock()
+    link = "https://example.invalid/runbook?view=1"
+    try:
+        await adapter._handle_slack_message(message(
+            "100.001", f"{assignment} disk full; see <{link}|runbook> "
+            "or https://example.invalid/chart?access_token=sample-url-value&view=2",
+            bot_id="B123MONITOR",
+        ))
+        await asyncio.wait_for(asyncio.gather(*adapter._alert_client._tasks), timeout=3)
+        adapter.handle_message.assert_awaited_once()
+        assert adapter.handle_message.await_args is not None
+        digest = adapter.handle_message.await_args.args[0]
+        assert "sample-db-value" not in digest.text and "sample-id-value" not in digest.text
+        assert "with spaces" not in digest.text
+        assert "disk full" in digest.text and link in digest.text
+        assert "sample-url-value" not in digest.text and "view=2" in digest.text
+    finally:
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scalar", ["|", ">-", "|2+", "", "!!str |", "&credential |", "# comment"])
+async def test_source_evidence_omits_multiline_credential_excerpt(scalar):
+    adapter = make_adapter()
+    adapter.config.extra["alert_correlation"]["source_evidence_channels"] = [CHANNEL]
+    adapter.handle_message = AsyncMock()
+    try:
+        await adapter._handle_slack_message(message(
+            "100.001", f"disk full; see https://example.invalid/runbook\n"
+            f"dbPassword: {scalar}\n  sample-block-credential\n  sample-second-line",
+            bot_id="B123MONITOR",
+        ))
+        await asyncio.wait_for(asyncio.gather(*adapter._alert_client._tasks), timeout=3)
+        adapter.handle_message.assert_awaited_once()
+        assert adapter.handle_message.await_args is not None
+        digest = adapter.handle_message.await_args.args[0]
+        assert "sample-block-credential" not in digest.text
+        assert "sample-second-line" not in digest.text
+        assert "Slack adapter source evidence" not in digest.text
+        assert digest.reply_anchor_override == "100.001"
     finally:
         await adapter.disconnect()
 
@@ -335,6 +442,165 @@ async def test_deletes_and_new_mentions_remove_pending_alerts_and_keep_a_live_an
         digest = await asyncio.wait_for(delivered.get(), timeout=3)
         assert "1 normalized observation(s)" in digest.text
         assert digest.reply_anchor_override == "100.003"
+    finally:
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("delete_team", "delete_channel", "deleted_ts", "should_dispatch"),
+    [
+        ("TALERT", CHANNEL, "100.001", False),
+        ("TOTHER", CHANNEL, "100.001", True),
+        ("TALERT", "COTHER", "100.001", True),
+        ("TALERT", CHANNEL, "100.0010", True),
+    ],
+    ids=["same-message", "other-workspace", "other-channel", "different-exact-timestamp"],
+)
+async def test_delete_while_alert_awaits_channel_resolution(
+    correlator_api, delete_team, delete_channel, deleted_ts, should_dispatch,
+):
+    adapter = make_adapter()
+    adapter.config.home_channel = HomeChannel(Platform.SLACK, "#tank-home", "tank-home")
+    adapter.config.extra["alert_correlation"]["channels"].append("COTHER")
+    adapter.config.extra["alert_correlation"]["source_evidence_channels"] = [CHANNEL]
+    adapter.handle_message = AsyncMock()
+    resolving, resume = asyncio.Event(), asyncio.Event()
+
+    async def resolve_channel_name(channel_id, *, team_id):
+        assert (channel_id, team_id) == (CHANNEL, "TALERT")
+        resolving.set()
+        await resume.wait()
+        return "logs"
+
+    adapter._resolve_channel_name = AsyncMock(side_effect=resolve_channel_name)
+    excerpt = "service=postgres disk full (original alert excerpt)"
+    original = asyncio.create_task(adapter._handle_slack_message(
+        message("100.001", excerpt, user=None, bot_id="B123MONITOR"),
+        {"team_id": "TALERT"},
+    ))
+    try:
+        await asyncio.wait_for(resolving.wait(), timeout=3)
+        await adapter._handle_slack_message(message(
+            "100.002", "", subtype="message_deleted", channel=delete_channel, deleted_ts=deleted_ts,
+        ), {"team_id": delete_team})
+        resume.set()
+        await asyncio.wait_for(original, timeout=3)
+        await asyncio.wait_for(asyncio.gather(*adapter._alert_client._tasks), timeout=3)
+        if should_dispatch:
+            correlator_api.assert_awaited_once()
+            adapter.handle_message.assert_awaited_once()
+            assert adapter.handle_message.await_args is not None
+            digest = adapter.handle_message.await_args.args[0]
+            assert (digest.source.scope_id, digest.reply_anchor_override) == ("TALERT", "100.001")
+            assert excerpt in digest.text
+        else:
+            assert not adapter.handle_message.await_args_list, "deleted alert dispatched a digest"
+            correlator_api.assert_not_awaited()
+    finally:
+        original.cancel()
+        await asyncio.gather(original, return_exceptions=True)
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_alert_deletion_tombstones_keep_only_the_most_recent_deletions(monkeypatch, correlator_api):
+    monkeypatch.setattr(alert_client, "_MAX_DELETED_ALERTS", 2)
+    adapter = make_adapter()
+    adapter.handle_message = AsyncMock()
+    try:
+        for event_ts, deleted_ts in (("100.011", "100.001"), ("100.012", "100.002"),
+                                     ("100.013", "100.003")):
+            await adapter._handle_slack_message(message(
+                event_ts, "", subtype="message_deleted", deleted_ts=deleted_ts,
+            ))
+        for ts in ("100.001", "100.002", "100.003"):
+            await adapter._handle_slack_message(message(ts, "disk full", user=None, bot_id="B123MONITOR"))
+        await asyncio.wait_for(asyncio.gather(*adapter._alert_client._tasks), timeout=3)
+        correlator_api.assert_awaited_once()
+        assert correlator_api.await_args is not None
+        assert [item.ts for item in correlator_api.await_args.args[3]] == ["100.001"]
+    finally:
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_deleted_root_cannot_dispatch_while_correlation_is_in_flight(correlator_api):
+    adapter = make_adapter()
+    adapter.config.extra["alert_correlation"]["source_evidence_channels"] = [CHANNEL]
+    adapter.handle_message = AsyncMock()
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    async def paused_correlator(*args):
+        entered.set()
+        await resume.wait()
+        return [alert_client.IncidentSummary(("100.001",), "disk pressure")]
+
+    correlator_api.side_effect = paused_correlator
+    try:
+        await adapter._handle_slack_message(message("100.001", "service=postgres disk full"))
+        await asyncio.wait_for(entered.wait(), timeout=3)
+        await adapter._handle_slack_message(message("100.002", "", subtype="message_deleted", deleted_ts="100.001"))
+        tasks = tuple(adapter._alert_client._tasks)
+        resume.set()
+        await asyncio.wait_for(asyncio.gather(*tasks), timeout=3)
+        adapter.handle_message.assert_not_awaited()
+    finally:
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mutation", ["delete_during_correlation", "edit_during_dispatch"])
+async def test_inflight_mutation_preserves_surviving_incident_without_duplicate_dispatch(correlator_api, mutation):
+    adapter = make_adapter()
+    adapter.config.extra["alert_correlation"]["source_evidence_channels"] = [CHANNEL]
+    entered, resume = asyncio.Event(), asyncio.Event()
+    independent, superseded, survivor = "100.001", "100.002", "100.003"
+
+    async def paused_correlator(socket, channel, request, observations, config, overflow):
+        timestamps = tuple(item.ts for item in observations)
+        if timestamps == (independent, superseded, survivor):
+            if mutation == "delete_during_correlation":
+                entered.set()
+                await resume.wait()
+            return [alert_client.IncidentSummary((independent,), "latency"),
+                    alert_client.IncidentSummary((superseded, survivor), "stale paired incident")]
+        return [alert_client.IncidentSummary(timestamps, "recomputed incident")]
+
+    async def deliver(event):
+        if mutation == "edit_during_dispatch" and event.reply_anchor_override == independent:
+            entered.set()
+            await resume.wait()
+
+    correlator_api.side_effect = paused_correlator
+    adapter.handle_message = AsyncMock(side_effect=deliver)
+    try:
+        await adapter._handle_slack_message(message(independent, "service=search timeout", bot_id="B123MONITOR"))
+        await adapter._handle_slack_message(message(superseded, "service=postgres disk full (old content)", bot_id="B123MONITOR"))
+        await adapter._handle_slack_message(message(survivor, "service=postgres disk full (surviving content)", bot_id="B123MONITOR"))
+        await asyncio.wait_for(entered.wait(), timeout=3)
+        if mutation == "delete_during_correlation":
+            await adapter._handle_slack_message(message(
+                "100.004", "", subtype="message_deleted", deleted_ts=superseded,
+            ))
+        else:
+            await adapter._handle_slack_message(message(
+                "100.004", "", subtype="message_changed",
+                message=message(superseded, f"<@{BOT}> investigate", bot_id="B123MONITOR"),
+            ))
+        tasks = tuple(adapter._alert_client._tasks)
+        resume.set()
+        await asyncio.wait_for(asyncio.gather(*tasks), timeout=3)
+        assert [tuple(item.ts for item in call.args[3]) for call in correlator_api.await_args_list] == [
+            (independent, superseded, survivor), (survivor,),
+        ]
+        events = [call.args[0] for call in adapter.handle_message.await_args_list]
+        digests = [event for event in events if event.adapter_generated_report]
+        assert [event.reply_anchor_override for event in digests] == [independent, survivor]
+        assert f'"alert_timestamps":["{survivor}"]' in digests[-1].text
+        assert "surviving content" in digests[-1].text and "recomputed incident" in digests[-1].text
+        direct = [event for event in events if not event.adapter_generated_report]
+        assert [event.message_id for event in direct] == ([superseded] if mutation == "edit_during_dispatch" else [])
     finally:
         await adapter.disconnect()
 

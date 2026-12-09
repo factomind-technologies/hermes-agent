@@ -727,6 +727,7 @@ Opt specific channels into incident digests instead of sending each unaddressed 
 slack:
   alert_correlation:
     channels: [C0123456789]
+    source_evidence_channels: [C0123456789] # optional; defaults to empty
     socket_path: ~/.hermes/run/slack-alert-correlator/correlator.sock
     window_seconds: 60
     dependencies:
@@ -749,10 +750,15 @@ their Slack timestamps are close, their services match or have a common dependen
 symptoms match (for example, connection errors or timeouts). Unlisted service labels can match
 within the same service but are not displayed; cross-service joins need the dependency map. Unaddressed
 posts are included even when no service or symptom is recognized. The configured Slack home
-channel is excluded. Each incident starts a separate turn expecting a reply in the original
+channel is excluded. Thread replies are not collected. Each incident starts a separate turn that can reply in the original
 thread of its earliest alert with a genuine @mention, or its earliest alert if none has one.
 Incident replies never broadcast to the channel. Summaries include counts, recognized services,
-symptom categories and source timestamps, not raw logs or attachments. Direct messages to Hermes in the logging channel keep their current content; the
+symptom categories and source timestamps by default. `source_evidence_channels` accepts explicit channel IDs only
+(not `*`). In those channels, only Slack-identified bot or app posts can supply the anchor's event
+metadata and a bounded, redacted text excerpt to verify and classify the alert. Enable this only
+where bot senders do not put secrets in alerts: redaction is best effort. If a credential field is
+detected anywhere in multiline text, the adapter withholds the excerpt. The standalone correlator
+never receives this evidence. Direct messages to Hermes in the logging channel keep their current content; the
 gateway doesn't backfill raw thread history there. This is a local heuristic, not a root-cause
 determination. Pending windows are in memory and are lost on gateway shutdown.
 
