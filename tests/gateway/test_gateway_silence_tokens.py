@@ -77,6 +77,38 @@ def _runner(monkeypatch, tmp_path):
     return runner
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("final, expected_sends", [("[SILENT]", 0), ("Feed delayed.", 1)])
+async def test_slack_incident_final_reaches_sender_only_for_a_reply(monkeypatch, tmp_path, final, expected_sends):
+    from gateway.config import PlatformConfig
+    from gateway.platforms.base import SendResult
+    from plugins.platforms.slack.adapter import SlackAdapter
+
+    runner = _runner(monkeypatch, tmp_path)
+    runner._run_agent = AsyncMock(return_value={"final_response": final, "failed": False, "messages": []})
+    adapter = SlackAdapter(PlatformConfig(enabled=True, extra={"reactions": False}))
+    adapter.send = AsyncMock(return_value=SendResult(success=True, message_id="100.002"))
+    source = adapter.build_source(chat_id="CLOGS", chat_type="group", user_id="U123USER",
+                                  thread_id="slack-incident-test/100.001")
+    key = "agent:main:slack:group:CLOGS:slack-incident-test/100.001"
+
+    async def handle(event):
+        return await runner._handle_message_with_agent(event, source, key, 1)
+
+    async def dispatch(event):
+        await adapter._process_message_background(event, key)
+
+    adapter.set_message_handler(handle)
+    adapter.handle_message = dispatch
+    await adapter._deliver_alert_digest(source, "[Slack incident digest]", "slack-incident-test", "100.001")
+    assert runner._run_agent.await_count == 1
+    assert adapter.send.await_count == expected_sends
+    if expected_sends:
+        assert adapter.send.await_args is not None
+        _, kwargs = adapter.send.await_args
+        assert kwargs["reply_to"] == "100.001"
+
+
 def test_exact_silence_tokens_are_intentional_silence():
     for token in ("[SILENT]", " SILENT ", "NO_REPLY", "no reply"):
         assert is_intentional_silence_response(token)

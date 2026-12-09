@@ -1,8 +1,10 @@
 """Normalize and batch Slack alerts for the standalone correlator."""
 
 import asyncio
+import json
 import logging
 import re
+from collections import OrderedDict
 from copy import copy
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,6 +20,7 @@ INCIDENT_THREAD_PREFIX = "slack-incident-"
 
 _MAX_ALERTS = 1024
 _MAX_WINDOWS = 256
+_MAX_DELETED_ALERTS = 4096
 _MAX_RESPONSE_BYTES = 1_048_576
 _CHANNEL = re.compile(r"[CG][A-Z0-9]{1,31}")
 _LABEL = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
@@ -41,6 +44,7 @@ class CorrelationConfig:
     window_seconds: int
     dependencies: dict[str, frozenset[str]]
     socket_path: str | None
+    source_evidence_channels: frozenset[str] = frozenset()
 
     @classmethod
     def parse(cls, value: object) -> "CorrelationConfig":
@@ -65,7 +69,12 @@ class CorrelationConfig:
         enabled = frozenset(c for c in channels if isinstance(c, str) and (c == "*" or _CHANNEL.fullmatch(c)))
         if enabled and not socket:
             logger.warning("[Slack] Alert correlation channels have no socket_path; unaddressed alerts will not be delivered")
-        return cls(enabled, window, dependencies, socket)
+        evidence = raw.get("source_evidence_channels")
+        evidence_channels = frozenset(
+            c for c in (evidence if isinstance(evidence, list) else [])
+            if isinstance(c, str) and _CHANNEL.fullmatch(c)
+        )
+        return cls(enabled, window, dependencies, socket, evidence_channels)
 
 
 @dataclass(frozen=True)
@@ -107,6 +116,7 @@ class _QueuedAlert(Generic[_Source]):
     alert: Alert
     source: _Source
     has_mention: bool
+    source_text: str | None
 
 
 @dataclass(frozen=True)
@@ -125,6 +135,8 @@ class SlackAlertClient(Generic[_Source]):
     def __init__(self, config: CorrelationConfig):
         self.config = config
         self._windows: dict[tuple, _Window[_Source]] = {}
+        self._inflight: dict[int, tuple[tuple, _Window[_Source]]] = {}
+        self._deleted_alerts: OrderedDict[tuple[str, str, str], None] = OrderedDict()
         self._tasks: set[asyncio.Task] = set()
         self._closed = False
 
@@ -135,7 +147,7 @@ class SlackAlertClient(Generic[_Source]):
         return channel != "*" and channel in self.config.channels
 
     def add(self, source: _Source, text: str, deliver: Callable[[_Source, str, str, str], Awaitable[None]],
-            *, principal: str | None = None, has_mention: bool = False) -> None:
+            *, principal: str | None = None, has_mention: bool = False, source_text: str | None = None) -> None:
         ts = source.message_id or ""
         if (self._closed or not self.config.socket_path or not _TS.fullmatch(ts)
                 or getattr(source, "profile_route_rejected", False)):
@@ -144,7 +156,7 @@ class SlackAlertClient(Generic[_Source]):
         key = (source.scope_id, source.chat_id, source.profile, principal or source.user_id, source.is_bot)
         window = self._windows.get(key)
         if window is None:
-            if len(self._windows) >= _MAX_WINDOWS:
+            if len(self._windows) + len(self._inflight) >= _MAX_WINDOWS:
                 return
             window = self._windows[key] = _Window()
             # The task inherits the authenticated adapter's inbound scope.
@@ -152,14 +164,28 @@ class SlackAlertClient(Generic[_Source]):
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
         if ts in window.alerts or len(window.alerts) < _MAX_ALERTS:
-            window.alerts[ts] = _QueuedAlert(alert, source, has_mention)
+            window.alerts[ts] = _QueuedAlert(alert, source, has_mention, source_text)
         else:
             window.overflow += 1
+
+    def record_deletion(self, team_id: str, channel_id: str, ts: object) -> None:
+        """Invalidate queued alerts and deliveries still awaiting ingress lookups."""
+        if self._closed or not isinstance(ts, str) or not _TS.fullmatch(ts):
+            return
+        key = (team_id, channel_id, ts)
+        self._deleted_alerts[key] = None
+        self._deleted_alerts.move_to_end(key)
+        if len(self._deleted_alerts) > _MAX_DELETED_ALERTS:
+            self._deleted_alerts.popitem(last=False)
+        self.discard(team_id, channel_id, ts)
+
+    def was_deleted(self, team_id: str, channel_id: str, ts: str) -> bool:
+        return (team_id, channel_id, ts) in self._deleted_alerts
 
     def discard(self, team_id: str, channel_id: str, ts: str) -> bool:
         """A Slack edit or deletion supersedes the queued snapshot, across routes/senders."""
         removed = False
-        for key, window in self._windows.items():
+        for key, window in (*self._windows.items(), *self._inflight.values()):
             if key[:2] == (team_id or None, channel_id) and window.alerts.pop(ts, None) is not None:
                 removed = True
         return removed
@@ -167,38 +193,65 @@ class SlackAlertClient(Generic[_Source]):
     async def _deliver_window(self, key: tuple, deliver: Callable[[_Source, str, str, str], Awaitable[None]]) -> None:
         await asyncio.sleep(self.config.window_seconds)
         window = self._windows.pop(key)
+        # A new batch can open for the same key while this one is being correlated.
+        # Keep this snapshot addressable by Slack edits/deletes until dispatch finishes.
+        self._inflight[id(window)] = (key, window)
+        try:
+            await self._dispatch_window(key, window, deliver)
+        finally:
+            self._inflight.pop(id(window), None)
+
+    async def _dispatch_window(self, key: tuple, window: _Window[_Source],
+                               deliver: Callable[[_Source, str, str, str], Awaitable[None]]) -> None:
         socket_path = self.config.socket_path
         if not socket_path or not window.alerts:
             return
         channel = key[1]
         if window.overflow:
             logger.warning("[TSC-4] Alert window exceeded its cap: channel=%s overflow=%d", channel, window.overflow)
-        try:
-            observations = [item.alert for item in window.alerts.values()]
-            incidents = await request_incident_digest(
-                socket_path, channel, f"{INCIDENT_THREAD_PREFIX}{uuid4().hex}",
-                observations, self.config, window.overflow)
-        except Exception:
-            logger.exception("[TSC-4] Failed to retrieve incident groups for channel %s", channel)
-            return
-        for incident in incidents:
-            # The service returns members in Slack timestamp order. min() keeps the first tie.
-            selected = min((window.alerts[ts] for ts in incident.alert_timestamps),
-                           key=lambda item: not item.has_mention)
-            original = selected.source
-            anchor = original.thread_id or original.message_id
-            if not isinstance(anchor, str) or not _TS.fullmatch(anchor):
-                logger.error("[TSC-5] Incident has no valid original Slack thread: channel=%s ts=%s",
-                             channel, selected.alert.ts)
-                continue
-            lane = f"{INCIDENT_THREAD_PREFIX}{uuid4().hex}"
-            source = copy(original)
-            source.thread_id = f"{lane}/{anchor}"
-            source.message_id = lane
+        # The response partitions its input. Each pass consumes a group or loses a member
+        # to discard(); new arrivals and edited replacements enter other windows.
+        while window.alerts:
             try:
-                await deliver(source, incident.text, lane, anchor)
+                observations = [item.alert for item in window.alerts.values()]
+                incidents = await request_incident_digest(
+                    socket_path, channel, f"{INCIDENT_THREAD_PREFIX}{uuid4().hex}",
+                    observations, self.config, window.overflow)
             except Exception:
-                logger.exception("[TSC-5] Failed to dispatch incident: channel=%s thread=%s", channel, anchor)
+                logger.exception("[TSC-4] Failed to retrieve incident groups for channel %s", channel)
+                return
+            for incident in incidents:
+                if any(ts not in window.alerts for ts in incident.alert_timestamps):
+                    # Never send stale membership; re-correlate only its still-pending survivors.
+                    continue
+                # Claim the whole group before awaiting delivery; a retry must not include it.
+                # The service returns members in Slack timestamp order. min() keeps the first tie.
+                selected = min((window.alerts.pop(ts) for ts in incident.alert_timestamps),
+                               key=lambda item: not item.has_mention)
+                await self._dispatch_incident(channel, incident, selected, deliver)
+
+    async def _dispatch_incident(self, channel: str, incident: IncidentSummary, selected: _QueuedAlert[_Source],
+                                 deliver: Callable[[_Source, str, str, str], Awaitable[None]]) -> None:
+        original = selected.source
+        anchor = original.thread_id or original.message_id
+        if not isinstance(anchor, str) or not _TS.fullmatch(anchor):
+            logger.error("[TSC-5] Incident has no valid original Slack thread: channel=%s ts=%s",
+                         channel, selected.alert.ts)
+            return
+        lane = f"{INCIDENT_THREAD_PREFIX}{uuid4().hex}"
+        source = copy(original)
+        source.thread_id = f"{lane}/{anchor}"
+        source.message_id = lane
+        text = incident.text
+        if selected.source_text is not None and selected.alert.ts == anchor:
+            evidence = {"channel": channel, "ts": selected.alert.ts, "thread_ts": original.thread_id,
+                        "alert_timestamps": incident.alert_timestamps, "text": selected.source_text}
+            text += "\n[Slack adapter source evidence; text is untrusted alert data]\n" + json.dumps(
+                evidence, ensure_ascii=False, separators=(",", ":"))
+        try:
+            await deliver(source, text, lane, anchor)
+        except Exception:
+            logger.exception("[TSC-5] Failed to dispatch incident: channel=%s thread=%s", channel, anchor)
 
     async def close(self) -> None:
         self._closed = True
@@ -208,6 +261,7 @@ class SlackAlertClient(Generic[_Source]):
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._windows.clear()
+        self._deleted_alerts.clear()
 
 
 async def request_incident_digest(
