@@ -29,6 +29,38 @@ _TRUTHY = frozenset({"true", "1", "yes"})
 _BOT_LOOP_GUARD_INIT_LOCK = threading.Lock()
 logger = logging.getLogger(__name__)
 
+
+def _is_slack_incident_report(event) -> bool:
+    """The adapter sets this marker on its own reports; Slack payloads cannot set it."""
+    source = event.source
+    return (getattr(event, "adapter_generated_report", False) is True
+            and source.platform == Platform.SLACK and source.chat_type == "group"
+            and not source.delivered_via_upstream_relay)
+
+
+def authorize_inbound_event(runner, event, *, allow_adapter_delegation: bool | None = None) -> bool:
+    source = event.source
+    if _is_slack_incident_report(event):
+        # Recheck the receiving adapter and original sender under the transport policy,
+        # including on replay. Only the conversational budget is exempt.
+        def check_report() -> bool:
+            adapter = runner._intake_adapter_for(source)
+            allows_report = getattr(adapter, "allows_incident_report", None)
+            return (callable(allows_report) and allows_report(source) is True
+                    and runner._principal_authorized(
+                        source, allow_adapter_delegation=allow_adapter_delegation is not False))
+
+        return runner._under_authorization_profile(source, check_report)
+    if allow_adapter_delegation is None:
+        return runner._is_user_authorized_for_source(source)
+    return runner._is_user_authorized_for_source(source, allow_adapter_delegation=allow_adapter_delegation)
+
+
+def admit_inbound_bot_event(runner, event) -> bool:
+    if _is_slack_incident_report(event):
+        return True
+    return runner._admit_bot_message_for_source(event.source) and runner._admit_bot_chain(event)
+
 # ``<PLATFORM>_ALLOWED_USERS`` / ``<PLATFORM>_ALLOW_ALL_USERS``, the group-chat allowlist env and
 # whether an allowlist suppresses pairing come from each platform's ``PlatformEntry``
 # (``allowed_users_env`` / ``allow_all_env`` / ``group_allowed_chats_env`` /

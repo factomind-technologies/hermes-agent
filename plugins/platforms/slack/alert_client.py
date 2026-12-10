@@ -27,6 +27,11 @@ _LABEL = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
 _TS = re.compile(r"[0-9]{1,12}\.[0-9]{1,6}")
 _SERVICE = re.compile(
     r'''\b(?:service(?:_name)?|app)["']?\s*[=:][\s`*"']*([a-z0-9][a-z0-9_.-]{0,63})(?![a-z0-9_.-])''')
+_STUCK_ORDER = re.compile(
+    r"(?:^|\s)\[\d{2}:\d{2}:\d{2}\.\d{1,6}\]\[(gl-mmm-\d{1,12})\][ \t]+"
+    r"stuckorder[ \t]*\|[ \t]*\1[ \t]*\|[ \t]*([a-z0-9][a-z0-9_.-]{0,63})[ \t]*"
+    r"\|[ \t]*([a-z0-9][a-z0-9_.-]{0,63})[ \t]*\|[ \t]*(?:buy|sell)[ \t]+"
+)
 _SYMPTOMS = tuple((name, re.compile(pattern)) for name, pattern in (
     ("connectivity", r"connection refused|connection reset|failed to connect|unreachable|econnrefused|dns failure"),
     ("latency", r"time[ -]?out|timed out|deadline exceeded|high latency|slow request"),
@@ -86,7 +91,15 @@ class Alert:
 
     @classmethod
     def parse(cls, ts: str, text: str, config: CorrelationConfig) -> "Alert":
+        truncated = len(text) > 8192
         text = text[:8192].lower()
+        stuck_orders = {match.groups() for match in _STUCK_ORDER.finditer(text)}
+        if stuck_orders:
+            # A mixed or truncated Slack post cannot safely be assigned to one market.
+            key = None
+            if len(stuck_orders) == 1 and not truncated:
+                key = "#" + sha256(b"stuck-order:" + ":".join(next(iter(stuck_orders))).encode()).hexdigest()
+            return cls(ts, None, "stuck order", key)
         symptom = next((name for name, pattern in _SYMPTOMS if pattern.search(text)), None)
         label = _SERVICE.search(text)
         service = label[1] if label and label[1] in config.dependencies else None

@@ -1,14 +1,17 @@
 """Exercise Slack ingress with a timed, opt-in incident digest."""
 
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
-from gateway.config import HomeChannel, Platform, PlatformConfig
+from gateway.config import GatewayConfig, HomeChannel, Platform, PlatformConfig
 from gateway.bot_loop_guard import BotLoopGuard, BotLoopGuardSettings
 from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner
+from gateway.session_envelope import check_native_route, snapshot_native
+from persistence.core.errors import AuthorityRefusal
 from plugins.platforms.slack import alert_client
 from plugins.platforms.slack.adapter import SlackAdapter, _apply_yaml_config
 
@@ -116,20 +119,30 @@ async def test_thread_mention_gate_runs_before_incident_correlation(correlator_a
 
 
 @pytest.mark.asyncio
-async def test_unmentioned_app_incidents_reach_gateway_admission_in_their_own_threads(correlator_api):
+async def test_unmentioned_app_incidents_reach_gateway_admission_in_their_own_threads(correlator_api, monkeypatch):
     adapter = make_adapter()
+    monkeypatch.setenv("SLACK_ALLOW_BOTS", "all")
+    adapter._team_clients["TTEST"] = object()
     runner = object.__new__(GatewayRunner)
+    runner.config = GatewayConfig(multiplex_profiles=False)
+    runner.adapters = {Platform.SLACK: adapter}
+    runner.session_store = SimpleNamespace(  # type: ignore[assignment]
+        _generate_session_key=lambda source: source.thread_id,
+        lookup_by_session_key=lambda route: SimpleNamespace(session_id=route),
+    )
     runner._scale_to_zero_note_real_inbound = lambda: None
     runner._hm_pre_gateway_dispatch_hook = AsyncMock(side_effect=lambda event, source: event)
-    runner._is_user_authorized_for_source = lambda source, *, allow_adapter_delegation=True: True
-    runner._adapter_profile_for_source = lambda source: ""
-    runner._bot_loop_guard = BotLoopGuard(settings=BotLoopGuardSettings)
+    runner._bot_loop_guard = BotLoopGuard(settings=lambda: BotLoopGuardSettings(max_events=3), clock=lambda: 1000)
+    adapter.set_authorization_check(lambda user_id, chat_type, chat_id, **kwargs: runner._is_user_authorized_for_source(
+        adapter.build_source(chat_id=chat_id or "", chat_type=chat_type or "group", user_id=user_id, **kwargs)))
     admitted = []
+    snapshots = []
 
     async def admit(event):
         if await runner._hm_admit_event(event) is not None:
-            assert event.source.is_bot and event.source.user_id is None
+            assert event.source.is_bot and event.source.user_id in (None, "UAPPBOT")
             assert event.reply_expected is False and not event.allow_gateway_control
+            snapshots.append((snapshot_native(runner, event), event.source))
             admitted.append(adapter._resolve_thread_ts(
                 event.reply_anchor_override, {"thread_id": event.source.thread_id}))
 
@@ -147,12 +160,80 @@ async def test_unmentioned_app_incidents_reach_gateway_admission_in_their_own_th
         for ts in timestamps:
             await adapter._handle_slack_message({
                 "type": "message", "subtype": "bot_message", "bot_id": "B123MONITOR",
-                "channel": CHANNEL, "channel_type": "channel", "ts": ts,
+                "channel": CHANNEL, "channel_type": "channel", "team": "TTEST", "ts": ts,
                 "text": "oms-13 | :rotating_light: Client Disconnected | oms13-readonly-probe",
             })
         await asyncio.wait_for(asyncio.gather(*adapter._alert_client._tasks), timeout=5)
         assert admitted == timestamps
         assert await runner._hm_admit_event(MessageEvent(text="bot follow-up", source=peer)) is None
+        other = adapter.build_source(chat_id=CHANNEL, chat_type="group", user_id="UOTHER", is_bot=True)
+        assert await runner._hm_admit_event(MessageEvent(text="ordinary bot message", source=other)) is not None
+        assert await runner._hm_admit_event(MessageEvent(text="[Slack incident digest] imitation", source=other)) is None
+        assert not runner._is_user_authorized_for_source(other), "ordinary bot traffic must still trip cooldown"
+        for payload, source in snapshots:
+            await check_native_route(runner, payload, source.thread_id, source, adapter)
+        # Both app identities must enter while conversational traffic is in cooldown.
+        for ts, author in (("100.007", {}), ("100.008", {"user": "UAPPBOT"})):
+            await adapter._handle_slack_message({
+                "type": "message", "subtype": "bot_message", "bot_id": "B123MONITOR",
+                "channel": CHANNEL, "channel_type": "channel", "team": "TTEST", "ts": ts, "text": "disk full", **author,
+            })
+        await asyncio.wait_for(asyncio.gather(*adapter._alert_client._tasks), timeout=5)
+        assert sorted(admitted) == [*timestamps, "100.007", "100.008"]
+        # An unattended report must not run once bot or channel policy changes.
+        payload, source = snapshots[0]
+        adapter.config.extra["allow_bots"] = "mentions"
+        monkeypatch.setenv("SLACK_ALLOW_BOTS", "mentions")
+        with pytest.raises(AuthorityRefusal, match="permission_denied"):
+            await check_native_route(runner, payload, source.thread_id, source, adapter)
+        monkeypatch.setenv("SLACK_ALLOW_BOTS", "all")
+        adapter.config.extra.update(allow_bots="all", allowed_channels=["CDIFFERENT"])
+        with pytest.raises(AuthorityRefusal, match="permission_denied"):
+            await check_native_route(runner, payload, source.thread_id, source, adapter)
+        adapter.config.extra.pop("allowed_channels")
+        assert source.scope_id == "TTEST"
+        adapter._team_clients.pop("TTEST")
+        with pytest.raises(AuthorityRefusal, match="permission_denied"):
+            await check_native_route(runner, payload, source.thread_id, source, adapter)
+        adapter._team_clients["TTEST"] = object()
+        adapter._channel_name_cache[("TTEST", CHANNEL)] = "logs"
+        for destination in (CHANNEL, "#logs"):
+            adapter.config.home_channel = HomeChannel(platform=Platform.SLACK, chat_id=destination, name="home")
+            with pytest.raises(AuthorityRefusal, match="permission_denied"):
+                await check_native_route(runner, payload, source.thread_id, source, adapter)
+        adapter.config.home_channel = HomeChannel(platform=Platform.SLACK, chat_id="#other", name="home")
+        adapter._channel_name_cache.clear()
+        adapter._app = SimpleNamespace()  # type: ignore[assignment]
+        client = SimpleNamespace(conversations_info=AsyncMock(return_value={"ok": True, "channel": {"name": "logs"}}))
+        adapter._team_clients["TTEST"] = client
+        adapter._resolve_channel_name = SlackAdapter._resolve_channel_name.__get__(adapter)
+        await check_native_route(runner, payload, source.thread_id, source, adapter)
+        client.conversations_info.assert_awaited_once_with(channel=CHANNEL)
+        client.conversations_info.return_value = {"ok": True, "channel": {"name": "other"}}
+        with pytest.raises(AuthorityRefusal, match="permission_denied"):
+            await check_native_route(runner, payload, source.thread_id, source, adapter)
+        client.conversations_info.return_value = {"ok": False}
+        with pytest.raises(AuthorityRefusal, match="permission_denied"):
+            await check_native_route(runner, payload, source.thread_id, source, adapter)
+        client.conversations_info.return_value = {"ok": True, "channel": {"name": "logs"}}
+        await check_native_route(runner, payload, source.thread_id, source, adapter)
+    finally:
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_slack_incident_dispatch_has_its_own_rate_budget(correlator_api):
+    adapter = make_adapter()
+    adapter.handle_message = AsyncMock()
+    adapter._incident_rate_guard = BotLoopGuard(settings=lambda: BotLoopGuardSettings(max_events=2), clock=lambda: 1000)
+    correlator_api.side_effect = lambda socket, channel, request, observations, config, overflow: [
+        alert_client.IncidentSummary((item.ts,), "[Slack incident digest]") for item in observations
+    ]
+    try:
+        for i in range(4):
+            await adapter._handle_slack_message(message(f"100.{i:03d}", "disk full", user=None, bot_id="B123MONITOR"))
+        await asyncio.wait_for(asyncio.gather(*adapter._alert_client._tasks), timeout=5)
+        assert [c.args[0].reply_anchor_override for c in adapter.handle_message.await_args_list] == ["100.000", "100.001"]
     finally:
         await adapter.disconnect()
 
@@ -170,6 +251,36 @@ async def test_unlisted_labels_are_keyed_without_forwarding_raw_values(correlato
         first, second, other = correlator_api.await_args.args[3]
         assert first.service is None and first.service_key == second.service_key != other.service_key
         assert "unlisted-secret" not in repr((first, second, other))
+    finally:
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_stuck_orders_are_keyed_by_process_venue_and_market(correlator_api):
+    adapter = make_adapter()
+    adapter.handle_message = AsyncMock()
+
+    def alert(process="gl-mmm-0009", venue="HyperLiquidSwap", market="IOTA-USDC-SWAP", order="0xabcd"):
+        return (f"[06:47:29.016976][{process}] StuckOrder | {process} | {venue} | {market} | "
+                f"BUY 193089@0.025916 | State:CANCEL_SUBMITTED | StuckFor:80.0min | OrderId:{order} | ExchOrderId:N/A")
+
+    try:
+        for i, text in enumerate((alert() + "\n" + alert(order="0xbeef"), alert(order="0xcafe"),
+                                  alert(process="gl-mmm-0010"), alert(venue="OtherSwap"),
+                                  alert(market="XMR-USDC-SWAP"),
+                                  alert() + "\n" + alert(market="XMR-USDC-SWAP"), "StuckOrder documentation"), 1):
+            await adapter._handle_slack_message(message(f"100.{i:03d}", text, user=None, bot_id="B123MONITOR"))
+        await asyncio.wait_for(asyncio.gather(*adapter._alert_client._tasks), timeout=5)
+        observations = correlator_api.await_args.args[3]
+        first, repeat, *others, mixed, plain = observations
+        assert first.symptom == repeat.symptom == "stuck order"
+        assert first.service_key == repeat.service_key and first.service_key.startswith("#")
+        assert len({item.service_key for item in (first, *others)}) == 4
+        assert all(item.service is None for item in observations)
+        assert mixed.symptom == "stuck order" and mixed.service_key is None
+        assert plain.symptom is None and plain.service_key is None
+        for raw in ("gl-mmm-0009", "hyperliquidswap", "iota-usdc-swap", "0xabcd"):
+            assert raw not in repr(observations).lower()
     finally:
         await adapter.disconnect()
 
@@ -462,6 +573,7 @@ async def test_delete_while_alert_awaits_channel_resolution(
 ):
     adapter = make_adapter()
     adapter.config.home_channel = HomeChannel(Platform.SLACK, "#tank-home", "tank-home")
+    adapter._team_clients.update(TALERT=object(), TOTHER=object())
     adapter.config.extra["alert_correlation"]["channels"].append("COTHER")
     adapter.config.extra["alert_correlation"]["source_evidence_channels"] = [CHANNEL]
     adapter.handle_message = AsyncMock()
@@ -471,6 +583,7 @@ async def test_delete_while_alert_awaits_channel_resolution(
         assert (channel_id, team_id) == (CHANNEL, "TALERT")
         resolving.set()
         await resume.wait()
+        adapter._channel_name_cache[(team_id, channel_id)] = "logs"
         return "logs"
 
     adapter._resolve_channel_name = AsyncMock(side_effect=resolve_channel_name)

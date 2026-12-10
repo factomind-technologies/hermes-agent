@@ -167,7 +167,8 @@ def _validate_native(runner, event, provenance=None, fresh_roles=False):
         # re-check denied what the inbound filter had just accepted (#139199).
         delegated = runner._adapter_flag(
             source.platform, "authorization_is_upstream", runner._adapter_profile_for_source(source))
-    if not runner._is_user_authorized_for_source(source, allow_adapter_delegation=delegated):
+    from gateway.authz_mixin import authorize_inbound_event
+    if not authorize_inbound_event(runner, event, allow_adapter_delegation=delegated):
         _refuse(event, 'permission_denied', 'user_not_authorized')
     for name in ('channel_prompt', 'channel_context', 'reply_anchor_override'):
         if getattr(event, name) is not None and not isinstance(getattr(event, name), str):
@@ -392,6 +393,12 @@ async def check_native_route(runner, payload, session_id, available_source, adap
     event = restore_native(payload, runner)
     # Validate the stored sender without recapturing files or trusting the binding caller.
     provenance = payload['native_text_v1'].get('provenance')
+    from inspect import iscoroutinefunction
+    from gateway.authz_mixin import _is_slack_incident_report
+    if _is_slack_incident_report(event) and runner._intake_adapter_for(event.source) is adapter:
+        prepare_report = getattr(adapter, 'prepare_incident_replay', None)
+        if iscoroutinefunction(prepare_report):
+            await prepare_report(event.source)
     async with _role_checked_scopes(runner, event.source, provenance) as fresh_roles:
         _validate_native(runner, event, provenance, fresh_roles)
     route = payload['native_text_v1']['route']

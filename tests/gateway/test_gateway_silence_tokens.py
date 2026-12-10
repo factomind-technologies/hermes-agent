@@ -86,7 +86,9 @@ async def test_slack_incident_final_reaches_sender_only_for_a_reply(monkeypatch,
 
     runner = _runner(monkeypatch, tmp_path)
     runner._run_agent = AsyncMock(return_value={"final_response": final, "failed": False, "messages": []})
-    adapter = SlackAdapter(PlatformConfig(enabled=True, extra={"reactions": False}))
+    adapter = SlackAdapter(PlatformConfig(enabled=True, extra={
+        "reactions": False, "alert_correlation": {"channels": ["CLOGS"], "socket_path": "/fake/correlator.sock"},
+    }))
     adapter.send = AsyncMock(return_value=SendResult(success=True, message_id="100.002"))
     source = adapter.build_source(chat_id="CLOGS", chat_type="group", user_id="U123USER",
                                   thread_id="slack-incident-test/100.001")
