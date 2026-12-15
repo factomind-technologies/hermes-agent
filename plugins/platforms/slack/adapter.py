@@ -53,6 +53,9 @@ from gateway.platforms.helpers import (
     MessageDeduplicator, authorization_ready, clarify_text_with_choices, inline_document_text, skipped_attachment_notice)
 from plugins.platforms.slack.adapter_config_readers import (
     _extra_or_env_channel_set_getter, _extra_or_env_flag_getter)
+from plugins.platforms.slack.accounts import (
+    _SOCKET_CLIENT_TASK_ATTRS, _cancel_socket_tasks, account_bot_tokens, merge_tokens,
+    socket_ping_pong_stale, socket_transport_connected)
 from gateway.platforms.base import (
     gateway_trust_env, BasePlatformAdapter, ExecApprovalPrompt,
     SendResult, SUPPORTED_DOCUMENT_TYPES, SUPPORTED_VIDEO_TYPES, _TEXT_INJECT_EXTENSIONS,
@@ -839,37 +842,6 @@ def _slack_per_request_proxy_middleware(proxy_url: Optional[str]) -> Callable[..
     return pin_per_request_proxy
 
 
-# SocketModeClient's background tasks (getattr-looked-up so an SDK rename degrades to a no-op).
-_SOCKET_CLIENT_TASK_ATTRS = ("current_session_monitor", "message_processor", "message_receiver")
-# Teardown wait cap: a task wedged in a network call must not hold up shutdown.
-_SOCKET_TASK_CANCEL_TIMEOUT_S = 3.0
-
-
-async def _cancel_socket_tasks(tasks: Any) -> None:
-    """Cancel Socket Mode tasks and await them (bounded); unawaited cancel still races the work."""
-    live = [
-        task
-        for task in tasks
-        if task is not None
-        and callable(getattr(task, "cancel", None))
-        and not (callable(getattr(task, "done", None)) and task.done())]
-    for task in live:
-        task.cancel()
-    pending = set(live)
-    if not pending:
-        return
-    done, still_running = await asyncio.wait(pending, timeout=_SOCKET_TASK_CANCEL_TIMEOUT_S)
-    for task in done:
-        if task.cancelled():
-            continue
-        if task.exception() is not None:  # pragma: no cover - defensive logging
-            logger.debug("[Slack] Socket Mode task failed while stopping", exc_info=task.exception())
-    if still_running:  # pragma: no cover - defensive logging
-        logger.warning(
-            "[Slack] %d Socket Mode task(s) did not stop within %.1fs", len(still_running),
-            _SOCKET_TASK_CANCEL_TIMEOUT_S)
-
-
 _SLACK_PROXY_HOSTS = ("slack.com", "files.slack.com", "wss-primary.slack.com")
 
 
@@ -1227,15 +1199,22 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             self._channel_team[channel_id] = team_id
         else:
             self._channel_team.pop(channel_id, None)
+        if self._channel_team_store is not None:
+            self._channel_team_store.record(channel_id, team_id)
         self._trim_oldest_dict_entries(self._channel_team, self._CHANNEL_TEAM_MAX)
         self._trim_oldest_dict_entries(self._channel_teams, self._CHANNEL_TEAM_MAX)
+
+    def _new_socket_handler(self, app_token: str) -> Any:
+        """A Socket Mode handler for ``app_token`` on the shared app (primary and account sockets)."""
+        handler = AsyncSocketModeHandler(self._app, app_token, proxy=self._proxy_url)
+        _apply_slack_proxy(handler.client, self._proxy_url)
+        return handler
 
     def _start_socket_mode_handler(self) -> None:
         """Start the Slack Socket Mode background task."""
         if not self._app or not self._app_token:
             raise RuntimeError("Socket Mode requires an initialized app and app token")
-        self._handler = AsyncSocketModeHandler(self._app, self._app_token, proxy=self._proxy_url)
-        _apply_slack_proxy(self._handler.client, self._proxy_url)
+        self._handler = self._new_socket_handler(self._app_token)
         task = asyncio.create_task(self._handler.start_async())
         self._socket_mode_task = task
         self._socket_handler_started_monotonic = time.monotonic()
@@ -1268,37 +1247,13 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
 
     async def _socket_transport_connected(self) -> Optional[bool]:
         """Best-effort check of current Socket Mode transport state."""
-        state = getattr(getattr(self._handler, "client", None), "is_connected", None)
-        if state is None:
-            return None
-        try:
-            value = state() if callable(state) else state
-            if asyncio.iscoroutine(value):
-                value = await value
-            return bool(value)
-        except Exception:  # pragma: no cover - optional client API
-            logger.debug("[Slack] Could not inspect Socket Mode transport state", exc_info=True)
-            return None
+        return await socket_transport_connected(self._handler)
 
     def _socket_ping_pong_stale(self) -> bool:
-        """No recent ping/pong on the transport. Slack pings every ``ping_interval`` even when idle,
-        and a client stuck on a closed session can still report ``is_connected()``, so staleness is
-        the reliable "wedged" signal. Non-numeric attrs (mocked clients) never reconnect."""
-        client = getattr(self._handler, "client", None)
-        if client is None:
-            return False
-        ping_interval = getattr(client, "ping_interval", None)
-        if not isinstance(ping_interval, (int, float)) or ping_interval <= 0:
-            return False
-        last = getattr(client, "last_ping_pong_time", None)
-        if last is None:
-            # No ping yet: healthy right after (re)connect until the grace window elapses.
-            started = self._socket_handler_started_monotonic
-            grace = max(self._socket_first_ping_grace_s, ping_interval * 2)
-            return started is not None and (time.monotonic() - started) > grace
-        if not isinstance(last, (int, float)):
-            return False
-        return (time.time() - last) > (ping_interval * self._socket_ping_stale_factor)
+        """No recent ping/pong on the primary transport (see ``accounts.socket_ping_pong_stale``)."""
+        return socket_ping_pong_stale(
+            self._handler, self._socket_handler_started_monotonic,
+            first_ping_grace_s=self._socket_first_ping_grace_s, stale_factor=self._socket_ping_stale_factor)
 
     async def _restart_socket_mode(self, reason: str) -> None:
         """Reconnect Socket Mode without rebuilding adapter state."""
@@ -1322,6 +1277,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                 await asyncio.sleep(self._socket_watchdog_interval_s)
                 if not self._running:
                     break
+                await self._heal_account_sockets()
                 task = self._socket_mode_task
                 if task is None:
                     await self._restart_socket_mode("socket task missing")
@@ -1737,13 +1693,20 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         proxy_url = _resolve_slack_proxy_url()
         if proxy_url:
             logger.info("[Slack] Using proxy for Slack transport: %s", safe_proxy_url_for_log(proxy_url))
-        bot_tokens = _load_slack_bot_tokens(raw_token, quiet=False)
+        accounts = self._load_slack_accounts(app_token)
+        if accounts is None:
+            return False
+        bot_tokens = merge_tokens(
+            _load_slack_bot_tokens(raw_token, quiet=False), (a.bot_token for a in accounts))
         lock_acquired = False
         try:
             if not self._acquire_platform_lock("slack-app-token", app_token, "Slack app token"):
                 return False
             lock_acquired = True
             self._running = False
+            await self._close_slack_accounts()
+            if not self._claim_slack_accounts(accounts):
+                return False
             # Cancel AND await the old watchdog so it can't see _running=False,
             # exit, and leave no monitor behind.
             await self._cancel_socket_watchdog("[Slack] Prior watchdog task failed while stopping")
@@ -1770,12 +1733,14 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             # task); on failure keep it False so ``finally`` releases the lock.
             try:
                 self._start_socket_mode_handler()
+                self._account_sockets.start()
                 self._running = True
                 self._ensure_socket_watchdog()
             except Exception:
                 self._running = False
                 try:
                     await self._stop_socket_mode_handler()
+                    await self._account_sockets.stop()
                 except Exception:  # pragma: no cover - defensive logging
                     logger.debug("[Slack] Cleanup after failed start raised", exc_info=True)
                 raise
@@ -1789,6 +1754,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         finally:
             if lock_acquired and not self._running:
                 self._release_platform_lock()
+                self._release_account_locks()
 
     def _fatal_missing_env(self, env_name: str) -> None:
         """Log + record the permanent config error for a missing SLACK_* token."""
@@ -1858,6 +1824,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         for key, stream in list(self._native_task_card_streams.items()):
             await self._stop_native_task_card_stream(key, stream)
         await self._stop_socket_mode_handler()
+        await self._close_slack_accounts()
         await self._close_workspace_clients()
         self._app = self._app_token = self._proxy_url = self._bot_user_id = None
         self._team_clients, self._team_bot_user_ids = {}, {}
@@ -6845,7 +6812,9 @@ async def _standalone_send(
     # Under multiplex os.environ may hold ANOTHER profile's token: read via the secret scope.
     raw_token = getattr(pconfig, "token", None) or get_secret("SLACK_BOT_TOKEN", "")
     # Comma-separated multi-workspace list plus slack_tokens.json; no team map, so try each.
-    tokens = _load_slack_bot_tokens(str(raw_token or ""), quiet=True)
+    from hermes_constants import get_hermes_home
+    tokens = merge_tokens(
+        _load_slack_bot_tokens(str(raw_token or ""), quiet=True), account_bot_tokens(get_hermes_home()))
     if not tokens:
         return send_error("Slack send failed: SLACK_BOT_TOKEN not configured", nothing_sent=True)
     token = tokens[0]

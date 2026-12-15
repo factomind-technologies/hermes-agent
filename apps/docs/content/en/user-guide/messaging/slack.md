@@ -251,6 +251,44 @@ The bot will **not** automatically join channels. You must invite it to each cha
 
 ---
 
+## Multiple Workspaces (one Slack app each)
+
+One gateway can be a full participant (messages, slash commands, approval and clarify buttons)
+in several Slack workspaces at once, for example your own, a partner's and a customer's. Slack
+app-level tokens cannot be shared across workspaces, so create one Slack app per extra workspace
+(steps 1–6, same `hermes slack manifest`, Socket Mode enabled) and list them in
+`~/.hermes/slack_accounts.json`:
+
+```json
+[
+  {"name": "partner",  "bot_token": "xoxb-...", "app_token": "xapp-..."},
+  {"name": "customer", "bot_token": "xoxb-...", "app_token": "xapp-..."}
+]
+```
+
+```bash
+chmod 600 ~/.hermes/slack_accounts.json   # it holds plaintext tokens
+hermes gateway restart
+```
+
+- `SLACK_BOT_TOKEN` + `SLACK_APP_TOKEN` stay the primary app; each account adds its own Socket
+  Mode connection. The file is read when the gateway connects, so restart after editing it.
+- Every app token is locked to one gateway process. If another gateway (any profile) already
+  holds an account's token, Slack does not connect and the error names that account and gateway.
+- A malformed file (missing fields, a token without its `xoxb-`/`xapp-` prefix, a duplicate name
+  or an app token used twice) stops Slack from connecting; the error names the entry, never a token.
+- Replies, cron deliveries and other sends pick the workspace that owns the channel. Hermes
+  remembers which workspace each channel belongs to in `~/.hermes/slack_channel_teams.json`, so
+  that still works after a restart.
+- `SLACK_ALLOWED_USERS` and every other Slack setting apply to all workspaces. Member IDs differ
+  per workspace, so list the IDs from each one.
+
+The comma-separated `SLACK_BOT_TOKEN` form still works for one Slack app installed in several
+workspaces: one app token receives events from all of them. Use `slack_accounts.json` when the
+workspaces have separate apps.
+
+---
+
 ## Slash Commands
 
 Every Hermes command (`/btw`, `/stop`, `/new`, `/model`, `/help`, ...)
