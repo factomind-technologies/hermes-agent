@@ -41,7 +41,6 @@ def make_adapter(dependencies=None):
 def correlator_api(monkeypatch):
     async def respond(socket_path, channel, request_id, observations, config, overflow):
         assert socket_path == "/fake/correlator.sock"
-        assert channel == CHANNEL
         # The gateway tests exercise dispatch and normalization, not the standalone grouping engine.
         return [alert_client.IncidentSummary(
             tuple(item.ts for item in observations),
@@ -334,6 +333,65 @@ async def test_opted_in_app_alert_carries_original_root_evidence_not_sent_to_cor
         assert '"channel":"CLOGS"' in digest.text and text in digest.text
         assert url_credential not in digest.text and "view=1" in digest.text
         assert digest.raw_message is None and not digest.allow_gateway_control
+    finally:
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_unlisted_app_config_warning_has_structured_root_evidence(correlator_api):
+    adapter = make_adapter()
+    adapter.config.extra["alert_correlation"]["channels"] = ["*"]
+    adapter.config.home_channel = HomeChannel(Platform.SLACK, "CHOME", "tank-home")
+    adapter.handle_message = AsyncMock()
+    text = ('[15:58:15.124513][fm-mmm-0001] KrxFepChannelHost | KrxFep.RxThreadCpus is ignored: '
+            'KrxFep.ReceiveMode is "CallerPolled"; private-value '
+            '[15:58:15.263384][fm-mmm-0001] VenueMaintenanceGate | DISABLED by config')
+    try:
+        await adapter._handle_slack_message(message("100.001", text, user=None, bot_id="BMONITOR"))
+        await adapter._handle_slack_message(message("100.002", text, user=None, bot_id="BMONITOR", thread_ts="100.001"))
+        await adapter._handle_slack_message(message("100.003", text, user=None, bot_id="BMONITOR", channel="CHOME"))
+        await adapter._handle_slack_message(message("100.004", "hello, connectivity test", user=None, bot_id="BGREETING"))
+        await asyncio.wait_for(asyncio.gather(*adapter._alert_client._tasks), timeout=3)
+        events = {call.args[0].reply_anchor_override: call.args[0] for call in adapter.handle_message.await_args_list
+                  if call.args[0].adapter_generated_report}
+        assert set(events) == {"100.001", "100.004"}
+        assert '"ts":"100.001","thread_ts":null,"alert_timestamps":["100.001"]' in events["100.001"].text
+        assert '"findings":["krx_fep_rx_affinity_ignored_caller_polled","venue_maintenance_gate_disabled"]' in events["100.001"].text
+        assert "private-value" not in events["100.001"].text and '"text":' not in events["100.001"].text
+        assert "findings" not in events["100.004"].text
+        assert all("private-value" not in repr(call.args[3]) for call in correlator_api.await_args_list)
+    finally:
+        await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_wildcard_attaches_root_bot_provenance_without_exposing_body(correlator_api):
+    adapter = make_adapter()
+    adapter.config.extra["alert_correlation"].update(
+        channels=["*"], non_source_evidence_channels=["CNOEVIDENCE"],
+        source_evidence_channels=["CNOEVIDENCE"],
+    )
+    adapter.config.home_channel = HomeChannel(Platform.SLACK, "CHOME", "tank-home")
+    adapter.handle_message = AsyncMock()
+    body = "arbitrary opaque payload: private-value"
+    try:
+        for ts, channel, thread_ts in (
+            ("100.001", CHANNEL, None), ("100.002", CHANNEL, "100.001"),
+            ("100.003", "CHOME", None), ("100.004", "CNOEVIDENCE", None),
+        ):
+            event = message(ts, body, user=None, bot_id="BUNKNOWN", channel=channel)
+            if thread_ts is not None:
+                event["thread_ts"] = thread_ts
+            await adapter._handle_slack_message(event)
+        await asyncio.wait_for(asyncio.gather(*adapter._alert_client._tasks), timeout=3)
+        digests = {call.args[0].reply_anchor_override: call.args[0].text
+                   for call in adapter.handle_message.await_args_list if call.args[0].adapter_generated_report}
+        assert set(digests) == {"100.001", "100.004"}
+        assert '"bot_authored_root":true' in digests["100.001"]
+        assert '"ts":"100.001","thread_ts":null,"alert_timestamps":["100.001"]' in digests["100.001"]
+        assert "Slack adapter source evidence" not in digests["100.004"]
+        assert all("private-value" not in digest for digest in digests.values())
+        assert all("private-value" not in repr(call.args[3]) for call in correlator_api.await_args_list)
     finally:
         await adapter.disconnect()
 

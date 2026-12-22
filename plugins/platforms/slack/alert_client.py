@@ -25,6 +25,21 @@ _MAX_RESPONSE_BYTES = 1_048_576
 _CHANNEL = re.compile(r"[CG][A-Z0-9]{1,31}")
 _LABEL = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
 _TS = re.compile(r"[0-9]{1,12}\.[0-9]{1,6}")
+_MMM_LOG_PREFIX = r"(?:^|\s)\[\d{2}:\d{2}:\d{2}\.\d{1,6}\]\[fm-mmm-\d+\]\s+"
+# Project known sender formats into a closed vocabulary; never copy matched text or values.
+_SOURCE_FINDINGS = tuple((kind, re.compile(pattern)) for kind, pattern in (
+    ("krx_fep_rx_affinity_ignored_caller_polled", _MMM_LOG_PREFIX +
+     r'KrxFepChannelHost\s*\|\s*KrxFep\.RxThreadCpus(?: \([^\r\n)]{0,300}\))? '
+     r'is ignored: KrxFep\.ReceiveMode is "CallerPolled"'),
+    ("venue_maintenance_gate_disabled", _MMM_LOG_PREFIX +
+     r"VenueMaintenanceGate\s*\|\s*DISABLED by config\b"),
+))
+
+
+def project_source_findings(text: str) -> tuple[str, ...]:
+    return tuple(kind for kind, pattern in _SOURCE_FINDINGS if pattern.search(text[:8192]))
+
+
 _SERVICE = re.compile(
     r'''\b(?:service(?:_name)?|app)["']?\s*[=:][\s`*"']*([a-z0-9][a-z0-9_.-]{0,63})(?![a-z0-9_.-])''')
 _STUCK_ORDER = re.compile(
@@ -50,6 +65,8 @@ class CorrelationConfig:
     dependencies: dict[str, frozenset[str]]
     socket_path: str | None
     source_evidence_channels: frozenset[str] = frozenset()
+    # None preserves existing deployments; an explicit list enables root provenance.
+    non_source_evidence_channels: frozenset[str] | None = None
 
     @classmethod
     def parse(cls, value: object) -> "CorrelationConfig":
@@ -79,7 +96,13 @@ class CorrelationConfig:
             c for c in (evidence if isinstance(evidence, list) else [])
             if isinstance(c, str) and _CHANNEL.fullmatch(c)
         )
-        return cls(enabled, window, dependencies, socket, evidence_channels)
+        exclusions = raw.get("non_source_evidence_channels")
+        excluded_channels = None
+        if isinstance(exclusions, list) and all(isinstance(c, str) and _CHANNEL.fullmatch(c) for c in exclusions):
+            excluded_channels = frozenset(exclusions)
+        elif "non_source_evidence_channels" in raw:
+            logger.warning("[Slack] Invalid non_source_evidence_channels; root provenance not enabled")
+        return cls(enabled, window, dependencies, socket, evidence_channels, excluded_channels)
 
 
 @dataclass(frozen=True)
@@ -130,6 +153,7 @@ class _QueuedAlert(Generic[_Source]):
     source: _Source
     has_mention: bool
     source_text: str | None
+    source_findings: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -160,7 +184,8 @@ class SlackAlertClient(Generic[_Source]):
         return channel != "*" and channel in self.config.channels
 
     def add(self, source: _Source, text: str, deliver: Callable[[_Source, str, str, str], Awaitable[None]],
-            *, principal: str | None = None, has_mention: bool = False, source_text: str | None = None) -> None:
+            *, principal: str | None = None, has_mention: bool = False, source_text: str | None = None,
+            source_findings: tuple[str, ...] = ()) -> None:
         ts = source.message_id or ""
         if (self._closed or not self.config.socket_path or not _TS.fullmatch(ts)
                 or getattr(source, "profile_route_rejected", False)):
@@ -177,7 +202,7 @@ class SlackAlertClient(Generic[_Source]):
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
         if ts in window.alerts or len(window.alerts) < _MAX_ALERTS:
-            window.alerts[ts] = _QueuedAlert(alert, source, has_mention, source_text)
+            window.alerts[ts] = _QueuedAlert(alert, source, has_mention, source_text, source_findings)
         else:
             window.overflow += 1
 
@@ -256,10 +281,20 @@ class SlackAlertClient(Generic[_Source]):
         source.thread_id = f"{lane}/{anchor}"
         source.message_id = lane
         text = incident.text
-        if selected.source_text is not None and selected.alert.ts == anchor:
+        exclusions = self.config.non_source_evidence_channels
+        root_bot = (exclusions is not None and original.is_bot
+                    and original.thread_id in (None, selected.alert.ts))
+        if (channel not in (exclusions or ()) and selected.alert.ts == anchor
+                and (root_bot or selected.source_text is not None or selected.source_findings)):
             evidence = {"channel": channel, "ts": selected.alert.ts, "thread_ts": original.thread_id,
-                        "alert_timestamps": incident.alert_timestamps, "text": selected.source_text}
-            text += "\n[Slack adapter source evidence; text is untrusted alert data]\n" + json.dumps(
+                        "alert_timestamps": incident.alert_timestamps}
+            if root_bot:
+                evidence["bot_authored_root"] = True
+            if selected.source_findings:
+                evidence["findings"] = selected.source_findings
+            if selected.source_text is not None:
+                evidence["text"] = selected.source_text
+            text += "\n[Slack adapter source evidence; any text is untrusted alert data]\n" + json.dumps(
                 evidence, ensure_ascii=False, separators=(",", ":"))
         try:
             await deliver(source, text, lane, anchor)

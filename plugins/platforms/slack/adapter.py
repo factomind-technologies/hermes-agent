@@ -80,7 +80,7 @@ try:  # sibling modules; support both package and flat plugin-dir import
     from .file_urls import is_slack_file_url, is_slack_signin_redirect
     from .adapter_authorship import (
         USER_MENTION_RE, attachment_label, inert_special_labels, not_senders_file, splice_mentions, unfurl_part)
-    from .alert_client import INCIDENT_THREAD_PREFIX, CorrelationConfig, SlackAlertClient
+    from .alert_client import INCIDENT_THREAD_PREFIX, CorrelationConfig, SlackAlertClient, project_source_findings
     from .adapter_forwarded import (
         append_forwards, files_with_forwarded, is_forward, own_bot_ids, shared_message_sections,
         slack_file_marker as _slack_file_marker)
@@ -101,7 +101,7 @@ except ImportError:  # pragma: no cover - plugin loaded outside package context
     from adapter_vault_code import SlackVaultCodeMixin  # type: ignore
     from adapter_image_batch import collect_image_uploads  # type: ignore
     from file_urls import is_slack_file_url, is_slack_signin_redirect  # type: ignore
-    from alert_client import INCIDENT_THREAD_PREFIX, CorrelationConfig, SlackAlertClient  # type: ignore
+    from alert_client import INCIDENT_THREAD_PREFIX, CorrelationConfig, SlackAlertClient, project_source_findings  # type: ignore
 
 
 logger = logging.getLogger(__name__)
@@ -4734,11 +4734,13 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         principal = user_id or str(event.get("bot_id") or event.get("app_id") or "")
         if principal:
             source_text = None
+            original = _slack_str_field(event, "text").strip() or section_text.strip()
+            source_findings = project_source_findings(original) if sender_is_bot else ()
             if sender_is_bot and channel_id in client.config.source_evidence_channels:
                 from agent.redact import redact_sensitive_text
                 # Only explicit channel opt-in can expose bounded, redacted original text to the
                 # agent. Never attach the raw event or send this evidence to the correlator.
-                original = _slack_str_field(event, "text").strip() or section_text.strip()
+
                 # Do not infer the end of a credential value in multiline Slack text.
                 # Tags, anchors and continuation lines may put the value on other lines.
                 multiline_credential = (
@@ -4751,7 +4753,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
                         force=True, redact_url_credentials=True,
                     )[:4096]
             client.add(source, text, self._deliver_alert_digest, principal=principal,
-                       has_mention=bool(_SLACK_INCIDENT_MENTION_RE.search(mention_text)), source_text=source_text)
+                       has_mention=bool(_SLACK_INCIDENT_MENTION_RE.search(mention_text)), source_text=source_text,
+                       source_findings=source_findings)
 
     def allows_incident_report(self, source: SessionSource) -> bool:
         """Recheck local intake rules for an unmentioned alert, including on durable replay."""
