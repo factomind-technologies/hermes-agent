@@ -234,3 +234,8 @@ class TestBroadcastMentions:
         assert section["text"]["text"].startswith("<!here>")
         assert kwargs["text"].startswith("<!here> deploy is done.")
         assert "<!channel>" in kwargs["text"]
+
+    def test_opt_out_escapes_every_broadcast_token_in_mrkdwn(self):
+        adapter, _ = _make_adapter({"allow_broadcast_mentions": False})
+        result = adapter.format_message("Broadcast <!everyone> <!channel> <!here|here>")
+        assert result == "Broadcast &lt;!everyone&gt; &lt;!channel&gt; &lt;!here|here&gt;"

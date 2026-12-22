@@ -2501,16 +2501,6 @@ class TestFormatMessage:
         assert result == "AT&amp;T &lt; 5 &gt; 3"
 
 
-    def test_escapes_special_broadcast_mentions(self, adapter):
-        adapter.config.extra["allow_broadcast_mentions"] = False
-        text = "Broadcast <!everyone> <!channel> <!here|here>"
-        result = adapter.format_message(text)
-        assert result == "Broadcast &lt;!everyone&gt; &lt;!channel&gt; &lt;!here|here&gt;"
-        assert "<!everyone>" not in result
-        assert "<!channel>" not in result
-        assert "<!here" not in result
-
-
     def test_code_block_preserved(self, adapter):
         # Slack mrkdwn doesn't recognize language tags — it would render the
         # tag as a literal first line of the code block — so the converter
