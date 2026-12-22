@@ -212,8 +212,8 @@ class TestBroadcastMentions:
     whether agent output can ping the room."""
 
     @pytest.mark.asyncio
-    async def test_default_never_pings_from_any_part_of_the_reply(self):
-        adapter, client = _make_adapter({"rich_blocks": True})
+    async def test_opt_out_never_pings_from_any_part_of_the_reply(self):
+        adapter, client = _make_adapter({"rich_blocks": True, "allow_broadcast_mentions": False})
 
         await adapter.send("C1", BROADCAST_MD)
 
@@ -223,8 +223,8 @@ class TestBroadcastMentions:
         assert "<!here>" not in str([b for b in kwargs["blocks"] if b["type"] == "section"])
 
     @pytest.mark.asyncio
-    async def test_opt_in_pings_from_paragraphs_lists_and_fallback(self):
-        adapter, client = _make_adapter({"rich_blocks": True, "allow_broadcast_mentions": True})
+    async def test_default_pings_from_paragraphs_lists_and_fallback(self):
+        adapter, client = _make_adapter({"rich_blocks": True})
 
         await adapter.send("C1", BROADCAST_MD)
 

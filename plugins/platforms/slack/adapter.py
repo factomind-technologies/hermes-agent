@@ -3100,8 +3100,9 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
 
     def _broadcast_mentions_allowed(self) -> bool:
         """``extra.allow_broadcast_mentions``: whether agent output may ping ``<!here>``/``<!channel>``/
-        ``<!everyone>``. False on a config-less instance (``_standalone_format_mrkdwn``)."""
-        return getattr(self, "config", None) is not None and self._extra_flag("allow_broadcast_mentions")
+        ``<!everyone>`` (default True). False on a config-less instance (``_standalone_format_mrkdwn``)."""
+        return getattr(self, "config", None) is not None and self._extra_flag(
+            "allow_broadcast_mentions", default=True)
 
     def format_tool_preview(self, preview) -> str:
         """Keep compact tool arguments out of mrkdwn emphasis conversion."""
@@ -3125,8 +3126,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             placeholders[key] = value
             return key
 
-        # <!everyone>/<!channel>/<!here> broadcast even from bots; escape the leading `<` unless the
-        # operator opted in (an unescaped token is then kept intact by the entity-protection pass).
+        # <!everyone>/<!channel>/<!here> broadcast even from bots; escape the leading `<` when the
+        # operator opted out (an unescaped token is kept intact by the entity-protection pass).
         text = content
         if not self._broadcast_mentions_allowed():
             text = _SLACK_SPECIAL_MENTION_RE.sub(lambda m: m.group(0).replace("<", "&lt;", 1), content)
@@ -4875,7 +4876,10 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
         is_thread_reply = bool(event_thread_ts and event_thread_ts != ts)
         # Gate shared-surface thread replies before either conversational dispatch or incident
         # collection. A broadcast or custom wake pattern is not a direct mention of this bot.
-        if (is_thread_reply and not is_one_to_one_dm
+        # Internal triggers (reactions) always carry a thread_ts and cannot hold a mention: they skip
+        # the mention requirements but NOT allowed_channels or user authorization.
+        force_process = bool(event.get("_hermes_force_process"))
+        if (is_thread_reply and not is_one_to_one_dm and not force_process
                 and self._slack_thread_require_mention() and not direct_mention):
             logger.debug(
                 "[Slack] Ignoring thread reply without direct mention "
@@ -4885,9 +4889,6 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
             direct_mention
             or _SLACK_HERE_RE.search(routing_text)
             or self._slack_message_matches_mention_patterns(routing_text))
-        # Internal triggers (reactions) skip the remaining mention requirement but NOT
-        # allowed_channels or user authorization.
-        force_process = bool(event.get("_hermes_force_process"))
         incident_only = correlate and not (is_mentioned or force_process
                                            or (is_command_text and _is_recognized_slack_command(command_probe_text)))
         # An admitted unmentioned bot can enter only the incident collector. Its report is

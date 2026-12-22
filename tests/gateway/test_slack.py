@@ -2502,6 +2502,7 @@ class TestFormatMessage:
 
 
     def test_escapes_special_broadcast_mentions(self, adapter):
+        adapter.config.extra["allow_broadcast_mentions"] = False
         text = "Broadcast <!everyone> <!channel> <!here|here>"
         result = adapter.format_message(text)
         assert result == "Broadcast &lt;!everyone&gt; &lt;!channel&gt; &lt;!here|here&gt;"
